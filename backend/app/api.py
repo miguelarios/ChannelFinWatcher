@@ -582,7 +582,20 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         )
 
 
-@router.delete("/channels/{channel_id}")
+async def _wait_for_nfo_writes():
+    """
+    Hold off a channel deletion until no NFO job is writing files.
+
+    A job that adds a file while the folder is being removed makes the removal
+    fail halfway. The wait is at most one channel's worth of NFO files.
+    """
+    from app.nfo_backfill_service import nfo_backfill_service
+
+    async with nfo_backfill_service.channel_lock:
+        yield
+
+
+@router.delete("/channels/{channel_id}", dependencies=[Depends(_wait_for_nfo_writes)])
 async def delete_channel(
     channel_id: int, 
     delete_media: bool = False,
@@ -1855,7 +1868,6 @@ async def start_nfo_backfill():
             "message": "NFO backfill job started"
         }
     """
-    import asyncio
     from app.nfo_backfill_service import nfo_backfill_service
 
     try:
@@ -1867,9 +1879,8 @@ async def start_nfo_backfill():
         total_channels = nfo_backfill_service.get_channels_needing_backfill()
 
         # Start backfill in background (fire and forget)
-        # Why asyncio.create_task? Allows API to return immediately while job runs
-        # This follows the pattern from scheduled_download_job.py
-        asyncio.create_task(nfo_backfill_service.start_backfill())
+        # Why in the background? Allows API to return immediately while job runs
+        nfo_backfill_service.start_in_background()
 
         return {
             "status": "started",
@@ -1932,7 +1943,6 @@ async def resume_nfo_backfill():
             "message": "NFO backfill job resumed"
         }
     """
-    import asyncio
     from app.nfo_backfill_service import nfo_backfill_service
 
     try:
@@ -1944,7 +1954,7 @@ async def resume_nfo_backfill():
             }
 
         # Resume in background (fire and forget)
-        asyncio.create_task(nfo_backfill_service.resume())
+        nfo_backfill_service.resume_in_background()
 
         return {
             "status": "resumed",
