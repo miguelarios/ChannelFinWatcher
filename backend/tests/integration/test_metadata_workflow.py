@@ -96,7 +96,7 @@ class TestMetadataWorkflowIntegration:
             # Mock metadata processing success. The 'completed' status is set
             # INSIDE the real service, so the mock must simulate that side
             # effect for the response to reflect it.
-            def fake_process(db, channel, url):
+            def fake_process(db, channel, url, channel_info=None):
                 channel.metadata_status = 'completed'
                 db.commit()
                 return (True, [])

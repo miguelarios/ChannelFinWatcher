@@ -229,7 +229,7 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
     # Process complete channel metadata including directory creation and image
     # downloads (blocking network/disk I/O → worker thread)
     metadata_success, metadata_errors = await asyncio.to_thread(
-        metadata_service.process_channel_metadata, db, db_channel, normalized_url
+        metadata_service.process_channel_metadata, db, db_channel, normalized_url, channel_info
     )
     
     if not metadata_success:
