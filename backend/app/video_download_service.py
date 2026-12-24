@@ -791,6 +791,9 @@ class VideoDownloadService:
         3. Original channel URL
         4. Non-flat extraction as last resort
 
+        A short answer (below min(limit, max(3, limit // 3))) is cross-checked
+        against the uploads playlist, and the longest list seen is returned.
+
         Args:
             channel_url: YouTube channel URL (fallback if channel_id not provided)
             limit: Maximum number of recent videos to return
@@ -847,8 +850,19 @@ class VideoDownloadService:
             }
         })
         
+        best_videos = []        # Longest list seen so far that was below the threshold
+        empty_listing = False   # A listing answered, but with nothing left after filtering
+        tabs_url = None         # URL that listed channel tabs instead of videos
+
         # Try each fallback in order
         for attempt_num, attempt in enumerate(fallback_attempts, 1):
+            # The channel URL lists the same videos again (slowly, when non-flat),
+            # so it can't improve on a list we already hold. Likewise a URL that
+            # returned tabs returns the same tabs when non-flat, after fetching
+            # every video in them.
+            if attempt['url'] == channel_url and (best_videos or tabs_url == channel_url):
+                break
+
             try:
                 # Configure yt-dlp options
                 opts = self.query_opts.copy()
@@ -873,6 +887,7 @@ class VideoDownloadService:
 
                     if not entries:
                         logger.warning(f"No entries returned, trying next fallback")
+                        empty_listing = True
                         continue
 
                     # Process entries using flexible ID extraction
@@ -918,9 +933,26 @@ class VideoDownloadService:
                     # Check if we got suspiciously few videos compared to what we requested
                     # If we asked for 10 videos but only got 1-2, try the next fallback method
                     # This handles cases where the uploads playlist (UC→UU) is broken/incomplete
-                    if len(videos) > 0 and len(videos) < max(3, limit // 3):
+                    # Capped at limit: a full answer to a limit of 1 or 2 is not suspicious
+                    if len(videos) > 0 and len(videos) < min(limit, max(3, limit // 3)):
                         logger.warning(f"Got only {len(videos)}/{limit} videos, trying next fallback method")
+                        # Keep it: the channel may really have only this many videos
+                        if len(videos) > len(best_videos):
+                            best_videos = videos
                         continue  # Try next fallback method
+
+                    if not videos and best_videos:
+                        continue  # Never swap a list we hold for an empty one
+
+                    # Channels with several tabs (Videos/Shorts/Live) list the tabs themselves
+                    # here. That says nothing about the videos, so it only counts as "no videos"
+                    # if a real listing already came back empty (e.g. a Shorts-only channel).
+                    if not videos and not empty_listing and skipped_count and not any(
+                        entry and self._extract_video_id(entry) for entry in entries[:limit]
+                    ):
+                        logger.warning("Got channel tabs instead of videos, trying next fallback method")
+                        tabs_url = attempt['url']
+                        continue
 
                     # Success! Return even if videos list is empty (valid channel with no videos)
                     if videos:
@@ -937,7 +969,8 @@ class VideoDownloadService:
                 logger.warning(f"Attempt {attempt_num}: yt-dlp error - {error_msg}")
                 
                 # Check for permanent errors that shouldn't be retried
-                if any(msg in error_msg.lower() for msg in ["private", "does not exist", "unavailable"]):
+                # (not permanent for the channel if it already gave us videos)
+                if not best_videos and any(msg in error_msg.lower() for msg in ["private", "does not exist", "unavailable"]):
                     return False, [], f"Channel error: {error_msg}"
                 
                 # Continue to next fallback for other errors
@@ -947,6 +980,10 @@ class VideoDownloadService:
                 logger.warning(f"Attempt {attempt_num}: Unexpected error - {str(e)}")
                 continue
         
+        if best_videos:
+            logger.info(f"Discovery complete: Found {len(best_videos)} videos (fewer than the limit of {limit})")
+            return True, best_videos, None
+
         # All fallbacks failed
         logger.error("All extraction attempts failed")
         return False, [], "Could not extract videos using any method"
