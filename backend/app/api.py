@@ -495,6 +495,13 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         # Find all video files on disk
         video_ids_on_disk = set()
         if media_path and os.path.exists(media_path):
+            # Load the channel's rows once: a video has ~5 files on disk, and a
+            # query per file adds up on large channels
+            known_downloads = {
+                d.video_id: d
+                for d in db.query(Download).filter(Download.channel_id == channel.id)
+            }
+
             for root, dirs, files in os.walk(media_path):
                 for file in files:
                     # Skip partial downloads
@@ -507,11 +514,18 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
                         video_id = match.group(1)
                         video_ids_on_disk.add(video_id)
                         
+                        is_sidecar = file.endswith(video_download_service.SIDECAR_EXTENSIONS)
+
                         # Check if we have a record
-                        download = db.query(Download).filter(
-                            Download.video_id == video_id,
-                            Download.channel_id == channel.id
-                        ).first()
+                        download = known_downloads.get(video_id)
+                        if download is None and not is_sidecar:
+                            # Downloads can run during a reindex, so this row may
+                            # be newer than known_downloads. Adding it a second
+                            # time would fail the whole reindex at commit.
+                            download = db.query(Download).filter(
+                                Download.video_id == video_id,
+                                Download.channel_id == channel.id
+                            ).first()
                         
                         if download:
                             if not download.file_exists:
@@ -531,7 +545,8 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
                             try:
                                 # Extract metadata (.info.json + embedded fallback)
                                 video_file_path = os.path.join(root, file)
-                                metadata = video_download_service.extract_video_metadata(video_file_path)
+                                # Sidecars never yield any, so don't spawn ffprobe for them
+                                metadata = None if is_sidecar else video_download_service.extract_video_metadata(video_file_path)
 
                                 if metadata and metadata.get('title'):
                                     # Create DB record with real metadata
