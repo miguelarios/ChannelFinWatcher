@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 from app.database import SessionLocal
 from app.models import Channel, ApplicationSettings, DownloadHistory, Download
 from app.video_download_service import video_download_service
-from app.overlap_prevention import scheduler_lock, JobAlreadyRunningError
+from app.overlap_prevention import scheduler_lock, media_delete_lock, JobAlreadyRunningError
 from app.utils import is_retryable_error
 from app.time_utils import utc_now
 
@@ -480,6 +480,21 @@ async def cleanup_old_videos(channel: Channel, db: Session) -> int:
         → Deletes 3 oldest videos
         → Returns 3
     """
+    async with media_delete_lock:
+        return await _cleanup_old_videos_locked(channel, db)
+
+
+def _remove_video_dir(video_dir: Path) -> None:
+    """Delete one video's directory (blocking; run in a worker thread)."""
+    if video_dir.exists():
+        shutil.rmtree(video_dir)
+        logger.debug(f"Deleted video directory: {video_dir}")
+    else:
+        logger.warning(f"Video directory not found (already deleted?): {video_dir}")
+
+
+async def _cleanup_old_videos_locked(channel: Channel, db: Session) -> int:
+    """Body of cleanup_old_videos; the caller must hold media_delete_lock."""
     try:
         # Query all completed downloads with existing files, sorted to put NULLs first, then oldest to newest
         # This ensures videos without upload_date metadata are deleted first, followed by oldest videos
@@ -524,11 +539,9 @@ async def cleanup_old_videos(channel: Channel, db: Session) -> int:
                     # Try to delete the parent directory (contains video + metadata + thumbnails)
                     video_dir = file_path.parent
 
-                    if video_dir.exists():
-                        shutil.rmtree(video_dir)
-                        logger.debug(f"Deleted video directory: {video_dir}")
-                    else:
-                        logger.warning(f"Video directory not found (already deleted?): {video_dir}")
+                    # Only the disk work leaves the event loop: on slow storage
+                    # (NAS) it would otherwise freeze every other request
+                    await asyncio.to_thread(_remove_video_dir, video_dir)
 
                 # Mark database record as deleted (preserve history)
                 # Don't delete the record - just mark when it was removed from disk

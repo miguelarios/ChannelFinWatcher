@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.config import get_settings
 from app.models import Channel, Download, DownloadHistory, ApplicationSettings
-from app.overlap_prevention import scheduler_lock, JobAlreadyRunningError
+from app.overlap_prevention import scheduler_lock, media_delete_lock, JobAlreadyRunningError
 from app.youtube_service import youtube_service
 from app.metadata_service import metadata_service
 from app.video_download_service import video_download_service
@@ -582,6 +582,59 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         )
 
 
+def _find_channel_media_dir(
+    directory_path: Optional[str], youtube_channel_id: str, media_dir: str
+) -> Optional[str]:
+    """
+    Locate a channel's media directory: the stored path, else a directory search.
+
+    Blocking disk access; run in a worker thread.
+    """
+    # Method 1: Try database-stored directory path
+    if directory_path and os.path.exists(directory_path):
+        logger.info(f"Using stored directory path: {directory_path}")
+        return directory_path
+
+    # Method 2: Fallback directory search
+    for directory in glob.glob(os.path.join(media_dir, '*/')):
+        if youtube_channel_id in os.path.basename(directory.rstrip('/')):
+            media_path = directory.rstrip('/')
+            logger.info(f"Found media directory: {media_path}")
+            return media_path
+
+    return None
+
+
+def _delete_channel_media(media_path: str, media_dir: str, channel_id: int) -> tuple[bool, int]:
+    """
+    Delete a channel's media directory, refusing any path outside media_dir.
+
+    Blocking disk access (seconds on a NAS); run in a worker thread. Failures
+    are logged, not raised, so the channel itself can still be removed.
+
+    Returns:
+        Tuple of (media_deleted, files_deleted)
+    """
+    files_deleted = 0
+    try:
+        if not os.path.exists(media_path):
+            return False, 0
+        # Safety check - ensure we're only deleting within media directory
+        media_path = os.path.abspath(media_path)
+        media_root = os.path.abspath(media_dir)
+        # Use commonpath for safer validation
+        if os.path.commonpath([media_path, media_root]) == media_root:
+            # Count files before deletion
+            for root, dirs, files in os.walk(media_path):
+                files_deleted += len(files)
+            shutil.rmtree(media_path)
+            logger.info(f"Deleted {files_deleted} files from {media_path}")
+            return True, files_deleted
+    except Exception as e:
+        logger.warning(f"Failed to delete media for channel {channel_id}: {e}")
+    return False, 0
+
+
 @router.delete("/channels/{channel_id}")
 async def delete_channel(
     channel_id: int, 
@@ -599,6 +652,14 @@ async def delete_channel(
     Returns:
         dict: Deletion status with media deletion summary
     """
+    # The lookup is inside the lock so that a second delete of the same channel
+    # waits for the first one and then gets a clean 404.
+    async with media_delete_lock:
+        return await _delete_channel_locked(channel_id, delete_media, db)
+
+
+async def _delete_channel_locked(channel_id: int, delete_media: bool, db: Session) -> dict:
+    """Body of delete_channel; the caller must hold media_delete_lock."""
     channel = db.query(Channel).filter(Channel.id == channel_id).first()
     if not channel:
         raise HTTPException(status_code=404, detail="Channel not found")
@@ -609,43 +670,20 @@ async def delete_channel(
     channel_name = channel.name
     channel_url = channel.url
     
-    # Find channel media directory - first try stored path, then directory search
-    media_path = None
-    
-    # Method 1: Try database-stored directory path
-    if channel.directory_path and os.path.exists(channel.directory_path):
-        media_path = channel.directory_path
-        logger.info(f"Using stored directory path: {media_path}")
-    else:
-        # Method 2: Fallback directory search
-        all_dirs = glob.glob(os.path.join(settings.media_dir, '*/')) 
-        for directory in all_dirs:
-            if channel.channel_id in os.path.basename(directory.rstrip('/')):
-                media_path = directory.rstrip('/')
-                # Update the database with the found path for next time
-                channel.directory_path = media_path
-                logger.info(f"Found and saved media directory: {media_path}")
-                break
+    # Find channel media directory - first try stored path, then directory search.
+    # Disk work runs in a worker thread: on slow storage (NAS) it takes seconds
+    # and would otherwise freeze every other request.
+    media_path = await asyncio.to_thread(
+        _find_channel_media_dir, channel.directory_path, channel.channel_id, settings.media_dir
+    )
     
     # Optionally delete media files BEFORE database (for better consistency)
     media_deleted = False
     files_deleted = 0
-    if delete_media and media_path and os.path.exists(media_path):
-        try:
-            # Safety check - ensure we're only deleting within media directory
-            media_path = os.path.abspath(media_path)
-            media_root = os.path.abspath(settings.media_dir)
-            # Use commonpath for safer validation
-            if os.path.commonpath([media_path, media_root]) == media_root:
-                import shutil
-                # Count files before deletion
-                for root, dirs, files in os.walk(media_path):
-                    files_deleted += len(files)
-                shutil.rmtree(media_path)
-                media_deleted = True
-                logger.info(f"Deleted {files_deleted} files from {media_path}")
-        except Exception as e:
-            logger.warning(f"Failed to delete media for channel {channel_id}: {e}")
+    if delete_media and media_path:
+        media_deleted, files_deleted = await asyncio.to_thread(
+            _delete_channel_media, media_path, settings.media_dir, channel_id
+        )
     
     # Delete from database AFTER filesystem operations (cascade deletes Download records)
     db.delete(channel)
@@ -665,7 +703,7 @@ async def delete_channel(
         "channel_id": channel_id,
         "channel_name": channel_name,
         "media_deleted": media_deleted,
-        "files_deleted": files_deleted if media_deleted else 0
+        "files_deleted": files_deleted
     }
 
 
@@ -1102,8 +1140,11 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     from fastapi import Response
     from app.manual_trigger_queue import add_to_queue
 
-    # Find the channel
-    channel = db.query(Channel).filter(Channel.id == channel_id).first()
+    # Find the channel. If a channel delete is removing files right now, wait for
+    # it: downloading into a directory that is being removed would leave files
+    # behind for a channel that no longer exists.
+    async with media_delete_lock:
+        channel = db.query(Channel).filter(Channel.id == channel_id).first()
     if not channel:
         raise HTTPException(status_code=404, detail="Channel not found")
 

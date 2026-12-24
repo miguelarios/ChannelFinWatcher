@@ -22,6 +22,7 @@ Usage:
         logger.warning("Job already running, skipping this execution")
 """
 
+import asyncio
 import logging
 from datetime import datetime
 from contextlib import contextmanager
@@ -31,6 +32,14 @@ from app.models import ApplicationSettings
 from app.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
+
+# Held while media directories are being removed (channel delete, retention
+# cleanup). The removal runs in a worker thread, so other requests keep being
+# served meanwhile; without this lock two removals of the same directory could
+# trip over each other's missing files, both stop early and leave files behind.
+# In-memory on purpose: waiters queue up instead of failing, and a crash cannot
+# leave it locked (the app runs as a single process with one event loop).
+media_delete_lock = asyncio.Lock()
 
 
 class JobAlreadyRunningError(Exception):
