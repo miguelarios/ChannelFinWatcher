@@ -170,7 +170,7 @@ ChannelFinWatcher downloads YouTube videos using yt-dlp, which creates `.info.js
 ### Channel Metadata Download (Already Implemented)
 The system already downloads channel-level metadata using `youtube_service.extract_channel_metadata_full()`:
 - Called when a new channel is added to monitoring
-- Uses `yt_dlp.YoutubeDL.extract_info(url, download=False)` with `extract_flat=False` and `playlistend=1`
+- Uses `yt_dlp.YoutubeDL.extract_info(url, download=False)` with `playlist_items='0'` (channel page only, no video lookups)
 - Removes the `entries` key to reduce file size from ~24MB to ~5KB
 - Saves to `{channel_name} [{channel_id}].info.json` in the channel root directory
 - This file contains: `channel`, `channel_id`, `description`, `tags`, `channel_follower_count`, etc.

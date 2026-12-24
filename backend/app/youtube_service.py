@@ -118,7 +118,10 @@ class YouTubeService:
             url: YouTube channel URL
             
         Returns:
-            Tuple of (success, channel_info_dict, error_message)
+            Tuple of (success, channel_info_dict, error_message). The dict's
+            'metadata' key holds yt-dlp's raw result, so a caller that also needs
+            the full metadata can pass it to extract_channel_metadata_full()
+            instead of asking YouTube again.
             
         Examples:
             success, info, error = service.extract_channel_info("https://youtube.com/@MrsRachel")
@@ -130,10 +133,18 @@ class YouTubeService:
         
         try:
             # Use base configuration with extract_flat for basic info extraction
-            basic_opts = {**self.base_ydl_opts, 'extract_flat': True, 'playlistend': 1}
+            # playlist_items='0' reads only the channel page header: everything we
+            # keep is there, so the Live and Shorts tabs need not be fetched
+            basic_opts = {**self.base_ydl_opts, 'extract_flat': True, 'playlist_items': '0'}
             with yt_dlp.YoutubeDL(basic_opts) as ydl:
                 # Extract channel information without downloading
                 info = ydl.extract_info(url, download=False)
+                
+                if info and info.get('_type') == 'url':
+                    # A channel whose only tab is Shorts (or Live) comes back as an
+                    # unresolved link to that tab; without '0' yt-dlp opens the tab
+                    ydl.params['playlist_items'] = '1'
+                    info = ydl.extract_info(url, download=False)
                 
                 if not info:
                     return False, None, "Could not extract channel information"
@@ -172,6 +183,7 @@ class YouTubeService:
                 
                 # Remove None values to keep response clean
                 channel_info = {k: v for k, v in channel_info.items() if v is not None}
+                channel_info['metadata'] = info
                 
                 logger.info(f"Successfully extracted channel info: {channel_info['name']} ({channel_info['channel_id']})")
                 return True, channel_info, None
@@ -207,7 +219,7 @@ class YouTubeService:
         
         return url
     
-    def extract_channel_metadata_full(self, url: str, output_dir: str) -> Tuple[bool, Optional[Dict], Optional[str]]:
+    def extract_channel_metadata_full(self, url: str, output_dir: str, metadata: Optional[Dict] = None) -> Tuple[bool, Optional[Dict], Optional[str]]:
         """
         Extract complete channel metadata and save to JSON file.
         
@@ -218,6 +230,8 @@ class YouTubeService:
         Args:
             url: YouTube channel URL
             output_dir: Directory path where metadata JSON will be saved
+            metadata: Raw metadata already fetched by extract_channel_info()
+                (its 'metadata' key); when omitted it is fetched from YouTube
             
         Returns:
             Tuple of (success, full_metadata_dict, error_message)
@@ -228,12 +242,13 @@ class YouTubeService:
         try:
             # Use base configuration with extract_flat=False for comprehensive extraction
             # This includes all anti-bot headers and delays to avoid HTTP 403 errors
-            # playlistend=1 limits processing to prevent rate limiting
-            full_metadata_opts = {**self.base_ydl_opts, 'extract_flat': False, 'playlistend': 1}
+            # playlist_items='0' reads the channel page only: entries are dropped below,
+            # so resolving even one video (player, JS challenge) would be wasted requests
+            full_metadata_opts = {**self.base_ydl_opts, 'extract_flat': False, 'playlist_items': '0'}
             
             with yt_dlp.YoutubeDL(full_metadata_opts) as ydl:
                 # Extract all channel info without downloading
-                info = ydl.extract_info(url, download=False)
+                info = metadata or ydl.extract_info(url, download=False)
                 
                 if not info:
                     return False, None, "Could not extract channel metadata"
