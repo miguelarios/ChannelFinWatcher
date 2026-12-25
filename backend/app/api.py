@@ -513,6 +513,9 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
                             Download.channel_id == channel.id
                         ).first()
                         
+                        if not download and db.query(Download.id).filter(Download.video_id == video_id).first():
+                            continue  # A collaboration that is recorded under another channel
+
                         if download:
                             if not download.file_exists:
                                 download.file_exists = True

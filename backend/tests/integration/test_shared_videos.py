@@ -1,0 +1,311 @@
+"""
+Videos that YouTube lists in several channels, and database errors within a run.
+
+downloads.video_id is unique over all channels. A second channel that lists the same
+video used to violate that, and because the whole scheduled run shares one session,
+every later channel failed as well.
+"""
+import asyncio
+import json
+import os
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import event, text
+from sqlalchemy.orm import sessionmaker
+
+import app.scheduled_download_job as job
+from app.models import ApplicationSettings, Channel, Download, DownloadHistory
+from app.utils import channel_dir_name
+from app.video_download_service import VideoDownloadService
+
+
+class FakeYoutubeDL:
+    """Writes the files that yt-dlp would write, into the folder of the video's host channel."""
+    hosts = {}       # video_id -> folder name
+    downloaded = []  # video IDs, in order
+    before_download = None
+
+    def __init__(self, opts):
+        self.opts = opts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def download(self, urls):
+        video_id = urls[0].split('v=')[1]
+        if FakeYoutubeDL.before_download:
+            FakeYoutubeDL.before_download(video_id)
+        FakeYoutubeDL.downloaded.append(video_id)
+        folder = os.path.join(self.opts['paths']['home'], self.hosts[video_id], '2026', video_id)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'x [{video_id}].mkv')
+        with open(path, 'wb') as f:
+            f.write(b'complete')
+        with open(path[:-4] + '.info.json', 'w') as f:
+            json.dump({'title': video_id, 'upload_date': '20260102'}, f)
+        for hook in self.opts['post_hooks']:
+            hook(path)
+
+
+class Library:
+    """Channels, their listings on YouTube, and the real scheduled job."""
+
+    def __init__(self, session_factory, db, service):
+        self.session_factory, self.db, self.service = session_factory, db, service
+        self.listings = {}
+
+    def add_channel(self, name, video_ids=(), **fields):
+        channel = Channel(url=f'https://www.youtube.com/@{name}', channel_id=f'UC{name}', name=name,
+                          **{'limit': 10, 'enabled': True, **fields})
+        self.db.add(channel)
+        self.db.commit()
+        self.listings[f'UC{name}'] = list(video_ids)
+        for video_id in video_ids:
+            FakeYoutubeDL.hosts.setdefault(video_id, channel_dir_name(channel))
+        return channel
+
+    def add_download(self, channel, video_id, **fields):
+        download = Download(channel_id=channel.id, video_id=video_id, title=video_id, **fields)
+        self.db.add(download)
+        self.db.commit()
+        return download
+
+    def run(self):
+        """Run the scheduled job; returns {channel name: (status, downloaded, skipped)}."""
+        last_id = max([h.id for h in self.db.query(DownloadHistory)], default=0)
+        asyncio.run(job.scheduled_download_job())
+        self.db.rollback()
+        self.db.expire_all()
+        names = {c.id: c.name for c in self.db.query(Channel)}
+        return {
+            names.get(h.channel_id): (h.status, h.videos_downloaded, h.videos_skipped)
+            for h in self.db.query(DownloadHistory).filter(DownloadHistory.id > last_id).order_by(DownloadHistory.id)
+        }
+
+    def owners(self):
+        self.db.expire_all()
+        return {d.video_id: (d.channel.name, d.status) for d in self.db.query(Download)}
+
+
+@pytest.fixture
+def library(db_engine, db_session, tmp_path):
+    session_factory = sessionmaker(autocommit=False, autoflush=False, bind=db_engine)
+    FakeYoutubeDL.hosts, FakeYoutubeDL.downloaded, FakeYoutubeDL.before_download = {}, [], None
+
+    async def no_wait(seconds):
+        pass
+
+    with patch('app.video_download_service.get_settings') as settings:
+        settings.return_value.media_dir = str(tmp_path / 'media')
+        settings.return_value.temp_dir = str(tmp_path / 'temp')
+        settings.return_value.cookies_file = str(tmp_path / 'cookies.txt')
+        service = VideoDownloadService()
+        library = Library(session_factory, db_session, service)
+        service.get_recent_videos = lambda url, limit=10, channel_id=None, **kw: (
+            True, [{'id': v, 'title': v} for v in library.listings[channel_id]], None)
+        with patch.object(job, 'video_download_service', service), \
+                patch.object(job, 'SessionLocal', session_factory), \
+                patch.object(job.asyncio, 'sleep', no_wait), \
+                patch('app.manual_trigger_queue.video_download_service', service), \
+                patch('app.video_download_service.yt_dlp.YoutubeDL', FakeYoutubeDL):
+            yield library
+
+
+def lock_value(library):
+    return library.db.query(ApplicationSettings).filter_by(key='scheduled_downloads_running').one().value
+
+
+class TestSharedVideos:
+
+    def test_every_channel_and_every_other_video_is_processed(self, library):
+        """Both channels list the videos for the first time, in the same run."""
+        library.add_channel('A', ['shared00001', 'shared00002', 'ownA0000001'])
+        library.add_channel('B', ['shared00001', 'ownB0000001', 'shared00002'])
+        library.add_channel('OnlyShared', ['shared00002', 'shared00001'])
+        library.add_channel('Last', ['ownL0000001'])
+
+        assert library.run() == {
+            'A': ('completed', 3, 0), 'B': ('completed', 1, 2),
+            'OnlyShared': ('completed', 0, 2), 'Last': ('completed', 1, 0),
+        }
+        assert library.run() == {
+            'A': ('completed', 0, 3), 'B': ('completed', 0, 3),
+            'OnlyShared': ('completed', 0, 2), 'Last': ('completed', 0, 1),
+        }
+        assert len(FakeYoutubeDL.downloaded) == len(set(FakeYoutubeDL.downloaded)) == 5
+        assert lock_value(library) == 'false'
+
+    @pytest.mark.parametrize('owner_enabled, record, taken_over', [
+        (True, dict(status='completed', file_exists=True), False),
+        (False, dict(status='completed', file_exists=True), False),
+        (True, dict(status='failed', file_exists=False), False),    # The owner retries it
+        (True, dict(status='failed', file_exists=False, retry_count=5), False),
+        (False, dict(status='failed', file_exists=False), True),    # Nobody would retry it
+        (True, dict(status='completed', file_exists=False), True),  # The owner's cleanup deleted it
+        (False, dict(status='downloading'), True),
+    ])
+    def test_video_is_taken_over_only_if_the_owner_does_not_keep_it(self, library, owner_enabled, record, taken_over):
+        # The owner itself no longer lists the video
+        owner = library.add_channel('Owner', enabled=owner_enabled)
+        library.add_download(owner, 'shared00001', **record)
+        library.add_channel('Other', ['shared00001'])
+
+        for _ in range(2):
+            assert library.run()['Other'][0] == 'completed'
+
+        assert library.owners() == {
+            'shared00001': ('Other', 'completed') if taken_over else ('Owner', record['status'])
+        }
+        assert FakeYoutubeDL.downloaded == (['shared00001'] if taken_over else [])
+
+    def test_video_of_a_deleted_channel_is_downloaded(self, library, test_client):
+        owner = library.add_channel('Owner', ['shared00001'])
+        library.add_channel('Other', ['shared00001'])
+        library.run()
+        assert library.owners()['shared00001'][0] == 'Owner'
+
+        with patch('app.api.remove_channel_from_yaml'), patch('app.api._remove_channel_schedule_safe'):
+            assert test_client.delete(f'/api/v1/channels/{owner.id}').status_code == 200
+
+        assert library.run() == {'Other': ('completed', 1, 0)}
+        assert library.owners() == {'shared00001': ('Other', 'completed')}
+
+    def test_video_recorded_by_a_concurrent_run_after_the_check(self, library):
+        """The check cannot see it, so the unique constraint reports it."""
+        manual = library.add_channel('Manual', enabled=False)
+        manual_id = manual.id
+        library.add_channel('B', ['shared00001', 'ownB0000001'])
+        library.add_channel('Last', ['ownL0000001'])
+
+        inserted = []
+
+        def insert_first(session, flush_context, instances):
+            if not inserted and any(getattr(o, 'video_id', None) == 'shared00001' for o in session.new):
+                inserted.append(True)
+                session.execute(text(
+                    "INSERT INTO downloads (channel_id, video_id, title, status, retry_count, file_exists)"
+                    f" VALUES ({manual_id}, 'shared00001', 't', 'downloading', 0, 1)"))
+                session.connection().connection.commit()
+
+        event.listen(library.session_factory, 'before_flush', insert_first)
+
+        assert library.run() == {'B': ('completed', 1, 1), 'Last': ('completed', 1, 0)}
+        assert library.owners()['shared00001'] == ('Manual', 'downloading')
+
+    def test_collaboration_in_the_folder_of_an_unmonitored_host(self, library):
+        """yt-dlp names the folder after the host; the record must still point to the file."""
+        FakeYoutubeDL.hosts['shared00001'] = 'Host [UChost]'
+        channel = library.add_channel('Guest', ['shared00001'], limit=1)
+        assert library.run() == {'Guest': ('completed', 1, 0)}
+        path = library.db.query(Download).one().file_path
+        assert 'Host [UChost]' in path and os.path.exists(path)
+
+        # So the channel limit applies to it
+        FakeYoutubeDL.hosts['newer000001'] = channel_dir_name(channel)
+        library.listings['UCGuest'] = ['newer000001']
+        library.db.query(Download).update({'upload_date': '20200101'})
+        library.db.commit()
+        library.run()
+        assert not os.path.exists(path)
+
+    def test_reindex_ignores_a_video_of_another_channel(self, library, test_client):
+        FakeYoutubeDL.hosts['shared00001'] = 'B [UCB]'
+        library.add_channel('A', ['shared00001'])
+        host = library.add_channel('B', ['ownB0000001'])
+        library.run()
+        assert library.owners()['shared00001'][0] == 'A'
+
+        with patch('app.api.get_settings') as settings:
+            settings.return_value.media_dir = library.service.media_path
+            response = test_client.post(f'/api/v1/channels/{host.id}/reindex')
+
+        assert response.status_code == 200, response.text
+        assert response.json()['added'] == 0
+
+
+class TestInterruptedMove:
+
+    @pytest.mark.parametrize('temp_file_left', [True, False])
+    def test_unfinished_record_with_a_file_on_disk(self, library, temp_file_left):
+        """The app was killed while a video was copied from temp/ to media/."""
+        channel = library.add_channel('A', ['killed00001', 'ownA0000001'])
+        library.add_channel('Last', ['ownL0000001'])
+        library.add_download(channel, 'killed00001', status='downloading')
+        name = os.path.join(channel_dir_name(channel), '2026', 'killed00001', 'x [killed00001].mkv')
+        target = os.path.join(library.service.media_path, name)
+        os.makedirs(os.path.dirname(target))
+        with open(target, 'wb') as f:
+            f.write(b'comp')
+        with open(target[:-4] + '.info.json', 'w') as f:
+            json.dump({'title': 't', 'upload_date': '20260101'}, f)
+        if temp_file_left:
+            source = os.path.join(library.service.temp_path, name)
+            os.makedirs(os.path.dirname(source))
+            with open(source, 'wb') as f:
+                f.write(b'complete')
+
+        # yt-dlp accepts any file that is already there, so an incomplete one must be gone by now
+        found = []
+        FakeYoutubeDL.before_download = lambda video_id: found.append(os.path.exists(target))
+
+        assert library.run() == {'A': ('completed', 2, 0), 'Last': ('completed', 1, 0)}
+        assert found[0] is not temp_file_left
+        assert library.owners()['killed00001'] == ('A', 'completed')
+
+
+class TestDatabaseErrorIsolation:
+
+    @pytest.mark.parametrize('statement', [
+        'INSERT INTO download_history', 'UPDATE download_history', 'INSERT INTO downloads',
+        'UPDATE downloads', 'SELECT downloads',
+    ])
+    def test_error_in_one_channel_does_not_reach_the_next(self, library, db_engine, statement):
+        """The statement keeps failing while the second channel is processed."""
+        library.add_channel('First', ['first000001'])
+        bad = library.add_channel('Bad', ['bad00000001'])
+        library.add_channel('Third', ['third000001'])
+        library.add_channel('Last', ['last0000001'])
+        bad_youtube_id, active = bad.channel_id, []
+        process = library.service.process_channel_downloads
+
+        def process_with_errors(channel, db):
+            active[:] = [1] if channel.channel_id == bad_youtube_id else []
+            try:
+                return process(channel, db)
+            finally:
+                active.clear()
+
+        @event.listens_for(db_engine, 'before_cursor_execute', retval=True)
+        def fail(conn, cursor, sql, parameters, context, executemany):
+            if active and sql.startswith(statement):
+                sql = 'INSERT INTO channels (name) VALUES (NULL)'  # A real IntegrityError
+                parameters = ()
+            return sql, parameters
+
+        library.service.process_channel_downloads = process_with_errors
+        results = library.run()
+
+        assert [results[n] for n in ('First', 'Third', 'Last')] == [('completed', 1, 0)] * 3
+        assert lock_value(library) == 'false'
+
+    def test_channel_deleted_during_the_run(self, library):
+        library.add_channel('First', ['first000001'])
+        gone = library.add_channel('Gone', ['gone0000001'])
+        library.add_channel('Last', ['last0000001'])
+        gone_id = gone.id
+
+        def delete_channel(video_id):
+            with library.session_factory() as other:
+                other.query(Channel).filter(Channel.id == gone_id).delete()
+                other.commit()
+
+        FakeYoutubeDL.before_download = lambda video_id: video_id == 'first000001' and delete_channel(video_id)
+
+        results = library.run()
+
+        assert results['First'] == results['Last'] == ('completed', 1, 0)
+        assert lock_value(library) == 'false'

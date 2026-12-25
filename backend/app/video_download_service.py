@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import yt_dlp
 
@@ -63,6 +64,8 @@ class VideoDownloadService:
         '720p': 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b',
         '480p': 'bv*[height<=480]+ba/b[height<=480]/bv*+ba/b',
     }
+
+    HANDLED_ELSEWHERE = "Another channel or run already takes care of this video."
 
     # Per-video retry policy:
     # - Within a run: retry transient failures up to WITHIN_RUN_RETRIES extra
@@ -275,12 +278,13 @@ class VideoDownloadService:
         Returns:
             Tuple of (should_download, existing_download_record)
         """
-        # Check database first
-        download = db.query(Download).filter(
-            Download.video_id == video_id,
-            Download.channel_id == channel.id
-        ).first()
-        
+        # Check database first. video_id is unique over all channels: YouTube lists
+        # a collaboration in every collaborator's channel, but we keep one copy.
+        download = db.query(Download).filter(Download.video_id == video_id).first()
+
+        if download and download.channel_id != channel.id:
+            return not self._is_kept_by_owner(download), None
+
         if download:
             if download.status == 'completed' and download.file_exists:
                 return False, download  # Skip - already have it
@@ -294,6 +298,10 @@ class VideoDownloadService:
                 return False, download
             elif not download.file_exists:
                 return True, download   # Re-download missing file
+            else:
+                # Never finished, e.g. the app was killed. The file on disk can be
+                # incomplete, and the record exists, so don't add the file below.
+                return True, download
         
         # No DB record - check disk
         settings = get_settings()
@@ -365,6 +373,34 @@ class VideoDownloadService:
                     not file.endswith('.part')):
                     return True
         return False
+
+    def _is_kept_by_owner(self, download: Download) -> bool:
+        """
+        Whether the channel that a video is recorded under has it or still tries to get it.
+
+        If not (its cleanup deleted the video, or it is disabled without having it),
+        another channel that lists the video may download it.
+        """
+        if download.status == 'completed':
+            return download.file_exists
+        return download.channel is not None and download.channel.enabled
+
+    def _remove_partial_copies(self, video_id: str):
+        """
+        Delete the incomplete library file of a video whose move was cut off.
+
+        yt-dlp copies a finished video from temp to media and only then deletes the
+        temp file. If both exist, the app was killed in between. yt-dlp would accept
+        the incomplete file; without it, yt-dlp moves the temp file again.
+        """
+        for root, dirs, files in os.walk(self.temp_path):
+            for filename in files:
+                if f"[{video_id}]" in filename and filename.lower().endswith(self.VIDEO_EXTENSIONS):
+                    source = os.path.join(root, filename)
+                    target = os.path.join(self.media_path, os.path.relpath(source, self.temp_path))
+                    if os.path.exists(target) and not os.path.samefile(source, target):
+                        logger.warning(f"Removing incomplete copy left by an interrupted run: {target}")
+                        os.remove(target)
 
     def _find_video_file_path(self, video_id: str, channel_dir_path: str) -> Optional[str]:
         """
@@ -1039,10 +1075,14 @@ class VideoDownloadService:
         
         try:
             # Check if download record already exists
-            existing_download = db.query(Download).filter(
-                Download.video_id == video_id,
-                Download.channel_id == channel.id
-            ).first()
+            existing_download = db.query(Download).filter(Download.video_id == video_id).first()
+            if existing_download and existing_download.channel_id != channel.id:
+                if self._is_kept_by_owner(existing_download):
+                    return False, self.HANDLED_ELSEWHERE
+                # Take the video over: start with a new record for this channel
+                db.delete(existing_download)
+                db.flush()
+                existing_download = None
             
             if existing_download and existing_download.status == 'completed':
                 logger.info(f"Video {video_id} already downloaded successfully")
@@ -1066,7 +1106,16 @@ class VideoDownloadService:
                 )
                 db.add(download)
             
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                # A run in another session recorded the video since the check above
+                db.rollback()
+                logger.info(f"Skipping {video_title} ({video_id}): {self.HANDLED_ELSEWHERE}")
+                return False, self.HANDLED_ELSEWHERE
+
+            if existing_download:
+                self._remove_partial_copies(video_id)
 
             # Configure yt-dlp for this specific video
             opts = self.download_opts.copy()
@@ -1093,6 +1142,9 @@ class VideoDownloadService:
             elif cookie_in_opts:
                 logger.debug(f"Using cookie file for download: {cookie_in_opts}")
 
+            final_paths = []  # Filled by yt-dlp once the finished video is in the library
+            opts['post_hooks'] = [final_paths.append]
+
             logger.info(f"Starting download: {video_title} ({video_id})")
             
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1108,6 +1160,10 @@ class VideoDownloadService:
 
                 # Verify download by finding the actual video file on disk
                 video_file_path = self._find_video_file_path(video_id, channel_dir_path)
+
+                # yt-dlp puts a collaboration into the folder of its host channel
+                if not video_file_path and final_paths:
+                    video_file_path = final_paths[-1]
 
                 if video_file_path and os.path.exists(video_file_path):
                     # SUCCESS: Video file exists on disk
@@ -1236,6 +1292,7 @@ class VideoDownloadService:
             # translator is tuned for yt-dlp's failure vocabulary, whereas this
             # branch catches unexpected non-yt-dlp errors (bugs, I/O, DB) whose
             # raw text is more useful verbatim for debugging.
+            db.rollback()  # After a failed statement the session is unusable until then
             error_msg = str(e)
             logger.error(f"Unexpected error downloading {video_title} ({video_id}): {error_msg}")
 
@@ -1360,6 +1417,8 @@ class VideoDownloadService:
                 if download_success:
                     downloaded_count += 1
                     logger.info(f"  ✅ Video {idx}/{len(new_videos)}: SUCCESS - {video_title_short}")
+                elif download_error == self.HANDLED_ELSEWHERE:
+                    skipped_count += 1
                 else:
                     # Log error but continue with remaining videos
                     logger.warning(f"  ❌ Video {idx}/{len(new_videos)}: FAILED - {video_title_short}: {download_error}")
@@ -1379,6 +1438,9 @@ class VideoDownloadService:
             return True, downloaded_count, None
             
         except Exception as e:
+            # The session is shared by the whole run. Without the rollback, a database
+            # error here would also fail every channel after this one.
+            db.rollback()
             error_msg = str(e)
             logger.error(f"Unexpected error processing channel {channel.name}: {error_msg}")
             
