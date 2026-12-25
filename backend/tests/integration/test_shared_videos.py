@@ -47,7 +47,7 @@ class FakeYoutubeDL:
         if FakeYoutubeDL.before_download:
             FakeYoutubeDL.before_download(video_id)
         FakeYoutubeDL.downloaded.append(video_id)
-        folder = os.path.join(self.opts['paths']['home'], self.hosts[video_id], '2026', video_id)
+        folder = os.path.join(self.opts['paths']['home'], self.hosts[video_id], '2026', f'x [{video_id}]')
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f'x [{video_id}].mkv')
         with open(path, 'wb') as f:
@@ -226,6 +226,60 @@ class TestSharedVideos:
         library.run()
         assert not os.path.exists(path)
 
+    @pytest.mark.parametrize('path', [
+        'outside/a/b/x [shared00001]/x [shared00001].mkv',      # Not in the library
+        'media/../outside/a/x [shared00001]/x [shared00001].mkv',
+        'media/x [shared00001].mkv',                            # Its folder is the library itself
+        'media/Host/x [shared00001].mkv',                       # ... a channel
+        'media/Host/2026/x [shared00001].mkv',                  # ... a season
+        'media/Host/2026/other/x [shared00001].mkv',            # ... of another video
+        'media/link/2026/x [shared00001]/x [shared00001].mkv',  # Outside through a symlink
+    ])
+    def test_a_path_that_cleanup_must_not_touch_is_not_recorded(self, library, tmp_path, path):
+        """Cleanup deletes the folder that contains the recorded file."""
+        (tmp_path / 'outside').mkdir()
+        (tmp_path / 'media' / 'link').symlink_to(tmp_path / 'outside')
+        library.add_channel('Guest', ['shared00001'])
+
+        def download(self, urls):
+            os.makedirs(os.path.dirname(tmp_path / path), exist_ok=True)
+            (tmp_path / path).write_bytes(b'complete')
+            self.opts['post_hooks'][0](str(tmp_path / path))
+
+        with patch.object(FakeYoutubeDL, 'download', download):
+            library.run()
+
+        record = library.db.query(Download).one()
+        assert (record.status, record.file_path) == ('failed', None)
+
+    def test_take_over_never_loses_the_old_record(self, library, db_engine):
+        """It is one UPDATE: if that fails, the old record is unchanged."""
+        owner = library.add_channel('Owner')
+        library.add_download(owner, 'shared00001', status='completed', file_exists=False,
+                             upload_date='20260102', deleted_at=DELETED)
+        library.add_channel('Other', ['shared00001'])
+        before = library.db.execute(text('SELECT * FROM downloads')).one()
+        failing, statements = [True], []
+
+        @event.listens_for(db_engine, 'before_cursor_execute', retval=True)
+        def fail(conn, cursor, sql, parameters, context, executemany):
+            if 'downloads' in sql and not sql.startswith('SELECT'):
+                statements.append(sql.split()[0])
+                if failing:
+                    return 'INSERT INTO channels (name) VALUES (NULL)', ()  # A real IntegrityError
+            return sql, parameters
+
+        library.run()
+        assert statements == ['UPDATE']
+        assert library.db.execute(text('SELECT * FROM downloads')).one() == before
+
+        failing.clear()
+        library.run()
+        after = library.db.query(Download).one()
+        assert set(statements) == {'UPDATE'}
+        assert (after.id, after.channel.name, after.status) == (before.id, 'Other', 'completed')
+        assert after.deleted_at is None
+
     def test_reindex_ignores_a_video_of_another_channel(self, library, test_client):
         FakeYoutubeDL.hosts['shared00001'] = 'B [UCB]'
         library.add_channel('A', ['shared00001'])
@@ -324,31 +378,19 @@ class TestNoRepeatedDownloads:
 
 class TestInterruptedMove:
 
-    @pytest.mark.parametrize('temp_file_left', [True, False])
-    def test_unfinished_record_with_a_file_on_disk(self, library, temp_file_left):
+    def test_unfinished_record_with_a_file_on_disk(self, library):
         """The app was killed while a video was copied from temp/ to media/."""
         channel = library.add_channel('A', ['killed00001', 'ownA0000001'])
         library.add_channel('Last', ['ownL0000001'])
         library.add_download(channel, 'killed00001', status='downloading')
-        name = os.path.join(channel_dir_name(channel), '2026', 'killed00001', 'x [killed00001].mkv')
-        target = os.path.join(library.service.media_path, name)
-        os.makedirs(os.path.dirname(target))
-        with open(target, 'wb') as f:
+        folder = os.path.join(library.service.media_path, channel_dir_name(channel), '2026', 'x [killed00001]')
+        os.makedirs(folder)
+        with open(os.path.join(folder, 'x [killed00001].mkv'), 'wb') as f:
             f.write(b'comp')
-        with open(target[:-4] + '.info.json', 'w') as f:
+        with open(os.path.join(folder, 'x [killed00001].info.json'), 'w') as f:
             json.dump({'title': 't', 'upload_date': '20260101'}, f)
-        if temp_file_left:
-            source = os.path.join(library.service.temp_path, name)
-            os.makedirs(os.path.dirname(source))
-            with open(source, 'wb') as f:
-                f.write(b'complete')
-
-        # yt-dlp accepts any file that is already there, so an incomplete one must be gone by now
-        found = []
-        FakeYoutubeDL.before_download = lambda video_id: found.append(os.path.exists(target))
 
         assert library.run() == {'A': ('completed', 2, 0), 'Last': ('completed', 1, 0)}
-        assert found[0] is not temp_file_left
         assert library.owners()['killed00001'] == ('A', 'completed')
 
 

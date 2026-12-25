@@ -400,22 +400,16 @@ class VideoDownloadService:
         ).count()
         return newer < channel.limit
 
-    def _remove_partial_copies(self, video_id: str):
+    def _is_in_own_library_folder(self, video_id: str, path: str) -> bool:
         """
-        Delete the incomplete library file of a video whose move was cut off.
+        Whether a path is <media>/<channel>/<season>/<... [video_id]>/<file>.
 
-        yt-dlp copies a finished video from temp to media and only then deletes the
-        temp file. If both exist, the app was killed in between. yt-dlp would accept
-        the incomplete file; without it, yt-dlp moves the temp file again.
+        Cleanup later deletes the folder that contains the recorded file, so a path
+        anywhere else must never be recorded.
         """
-        for root, dirs, files in os.walk(self.temp_path):
-            for filename in files:
-                if f"[{video_id}]" in filename and filename.lower().endswith(self.VIDEO_EXTENSIONS):
-                    source = os.path.join(root, filename)
-                    target = os.path.join(self.media_path, os.path.relpath(source, self.temp_path))
-                    if os.path.exists(target) and not os.path.samefile(source, target):
-                        logger.warning(f"Removing incomplete copy left by an interrupted run: {target}")
-                        os.remove(target)
+        relative = os.path.relpath(os.path.realpath(path), os.path.realpath(self.media_path))
+        parts = Path(relative).parts
+        return len(parts) == 4 and '..' not in parts and f"[{video_id}]" in parts[2]
 
     def _find_video_file_path(self, video_id: str, channel_dir_path: str) -> Optional[str]:
         """
@@ -1091,14 +1085,11 @@ class VideoDownloadService:
         try:
             # Check if download record already exists
             existing_download = db.query(Download).filter(Download.video_id == video_id).first()
+            taken_over = None
             if existing_download and existing_download.channel_id != channel.id:
                 if not self._can_take_over(existing_download, channel, db):
                     return False, self.HANDLED_ELSEWHERE
-                # Take the video over: start with a new record for this channel, but keep the date
-                video_info = {**video_info, 'upload_date': existing_download.upload_date}
-                db.delete(existing_download)
-                db.flush()
-                existing_download = None
+                taken_over, existing_download = existing_download, None
             
             if existing_download and existing_download.status == 'completed':
                 logger.info(f"Video {video_id} already downloaded successfully")
@@ -1109,6 +1100,20 @@ class VideoDownloadService:
                 download = existing_download
                 download.status = 'downloading'
                 download.error_message = None
+            elif taken_over:
+                # Change the record in place, so that one commit moves it completely or not
+                # at all. The upload date stays: it decides who may take the video over.
+                download = taken_over
+                download.channel_id = channel.id
+                download.status = 'downloading'
+                download.error_message = None
+                download.retry_count = 0
+                download.file_exists = False
+                download.file_path = None
+                download.file_size = None
+                download.deleted_at = None
+                download.completed_at = None
+                download.created_at = utc_now()
             else:
                 # Note: upload_date from flat extraction is usually NULL/None
                 # We'll populate it from .info.json after download completes
@@ -1129,9 +1134,6 @@ class VideoDownloadService:
                 db.rollback()
                 logger.info(f"Skipping {video_title} ({video_id}): {self.HANDLED_ELSEWHERE}")
                 return False, self.HANDLED_ELSEWHERE
-
-            if existing_download:
-                self._remove_partial_copies(video_id)
 
             # Configure yt-dlp for this specific video
             opts = self.download_opts.copy()
@@ -1178,7 +1180,7 @@ class VideoDownloadService:
                 video_file_path = self._find_video_file_path(video_id, channel_dir_path)
 
                 # yt-dlp puts a collaboration into the folder of its host channel
-                if not video_file_path and final_paths:
+                if not video_file_path and final_paths and self._is_in_own_library_folder(video_id, final_paths[-1]):
                     video_file_path = final_paths[-1]
 
                 if video_file_path and os.path.exists(video_file_path):
