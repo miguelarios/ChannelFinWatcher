@@ -284,6 +284,12 @@ class VideoDownloadService:
         if download:
             if download.status == 'completed' and download.file_exists:
                 return False, download  # Skip - already have it
+            elif download.status == 'failed' and self._find_channel_video(
+                video_id, channel, get_settings().media_dir
+            ):
+                # Older versions marked a download failed when they looked in the wrong
+                # folder. Let download_video record the file, even after the retry cap.
+                return True, download
             elif download.status == 'failed' and download.retry_count >= self.MAX_AUTO_RETRIES:
                 # Permanently failing video - stop auto-retrying it every run.
                 # A manual retry (which resets retry_count) can revive it.
@@ -297,9 +303,7 @@ class VideoDownloadService:
         
         # No DB record - check disk
         settings = get_settings()
-        channel_dir = channel_dir_name(channel)  # Helper function for safe path construction
-        media_path = os.path.join(settings.media_dir, channel_dir)
-        video_file_path = self._find_video_file_path(video_id, media_path)
+        video_file_path = self._find_channel_video(video_id, channel, settings.media_dir)
 
         if video_file_path:
             # Extract metadata (.info.json + embedded fallback)
@@ -409,6 +413,41 @@ class VideoDownloadService:
                         return full_path
 
         logger.warning(f"No video file found for video_id={video_id} in {channel_dir_path}")
+        return None
+
+    def _find_channel_video(self, video_id: str, channel: Channel, media_root: str) -> Optional[str]:
+        """
+        Find a video in any of the channel's folders.
+
+        yt-dlp names the folder itself, from YouTube's current channel name and with
+        its own character replacements ("AC/DC" becomes "AC⧸DC"), so it can differ from
+        channel_dir_name(). Only the "[channel_id]" ending is always the same.
+
+        Args:
+            video_id: YouTube video ID (11 characters)
+            channel: Channel database model
+            media_root: Media directory that holds the channel folders
+
+        Returns:
+            Full path to video file if found, None otherwise
+        """
+        expected_dir = channel_dir_name(channel)
+        video_file_path = self._find_video_file_path(video_id, os.path.join(media_root, expected_dir))
+        if video_file_path:
+            return video_file_path
+
+        # Only now list the media root, which can be slow on a NAS
+        try:
+            names = sorted(os.listdir(media_root))
+        except OSError as e:
+            logger.warning(f"Could not list media directory {media_root}: {e}")
+            return None
+
+        for name in names:
+            if name.endswith(f"[{channel.channel_id}]") and name != expected_dir:
+                video_file_path = self._find_video_file_path(video_id, os.path.join(media_root, name))
+                if video_file_path:
+                    return video_file_path
         return None
 
     def _wait_for_info_json_ready(self, video_file_path: str, timeout: int = 10, check_interval: float = 0.2) -> bool:
@@ -1097,17 +1136,17 @@ class VideoDownloadService:
             
             with yt_dlp.YoutubeDL(opts) as ydl:
                 # Download the video
-                ydl.download([video_url])
+                # A failed record whose file is on disk only needs recording. The upload date
+                # is required because cleanup deletes videos without one first.
+                on_disk = self._find_channel_video(video_id, channel, self.media_path) if existing_download else None
+                if not (on_disk and self.extract_upload_date_from_info_json(on_disk)):
+                    ydl.download([video_url])
 
                 # CRITICAL: With ignoreerrors=True, yt-dlp doesn't throw exceptions on failure
                 # We MUST verify the file actually exists on disk before marking as successful
 
-                # Build channel directory path for verification
-                channel_dir = channel_dir_name(channel)
-                channel_dir_path = os.path.join(self.media_path, channel_dir)
-
                 # Verify download by finding the actual video file on disk
-                video_file_path = self._find_video_file_path(video_id, channel_dir_path)
+                video_file_path = self._find_channel_video(video_id, channel, self.media_path)
 
                 if video_file_path and os.path.exists(video_file_path):
                     # SUCCESS: Video file exists on disk

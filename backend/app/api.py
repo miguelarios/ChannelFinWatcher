@@ -563,7 +563,9 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         
         for download in db_downloads:
             if download.video_id not in video_ids_on_disk:
-                if download.file_exists:
+                # The channel can have a second folder that was not scanned (see
+                # _find_channel_video), so also check the recorded file itself
+                if download.file_exists and not (download.file_path and os.path.exists(download.file_path)):
                     download.file_exists = False
                     stats["missing"] += 1
         
