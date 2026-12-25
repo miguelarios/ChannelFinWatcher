@@ -5,8 +5,9 @@
 #
 # Starts the image the way users do and checks the behaviour documented in
 # docs/DEPLOYMENT.md: the app runs as PUID/PGID with the requested umask and a
-# writable HOME, files already in media/ keep their owner, and invalid
-# settings fail clearly. Run by .github/workflows/docker-smoke.yml.
+# writable HOME, files already in media/ keep their owner, starting does not
+# copy the app's code into the container, and invalid settings fail clearly.
+# Run by .github/workflows/docker-smoke.yml.
 
 set -eu
 
@@ -60,6 +61,17 @@ check "backend HOME" "HOME=/home/appuser" \
 check "database owner" "1500:1500" "$(docker exec "$NAME" stat -c %u:%g /app/data/app.db)"
 check "existing media file keeps its owner" "1234:1234" \
     "$(docker exec "$NAME" stat -c %u:%g /app/media/existing.mkv)"
+# The frontend runs from read-only code owned by the image's user, so a
+# non-default PUID must not re-own it: that copies ~600 MB of node_modules into
+# the container's writable layer before the app can start.
+check "node_modules files copied into the container" "0" \
+    "$(docker diff "$NAME" | grep -c ' /app/frontend/node_modules' || true)"
+check "frontend files the app user cannot read" "0" \
+    "$(docker exec -u appuser "$NAME" find /app/frontend ! -readable | wc -l)"
+check "frontend responds" "200" "$(docker exec "$NAME" curl -s -o /dev/null -w '%{http_code}' \
+    --retry 15 --retry-delay 2 --retry-connrefused http://localhost:3000/)"
+check "frontend cache is writable" "yes" "$(docker exec -u appuser "$NAME" \
+    sh -c 'test -w /app/frontend/.next/cache && echo yes || echo no')"
 TZ_ABBR=$(docker exec "$NAME" date +%Z)
 case "$TZ_ABBR" in CST|CDT) pass "timezone ($TZ_ABBR)" ;; *) fail "timezone: expected CST/CDT, got '$TZ_ABBR'" ;; esac
 if docker logs "$NAME" 2>&1 | grep -q CRIT; then fail "supervisord logged CRIT"; else pass "no supervisord CRIT"; fi
