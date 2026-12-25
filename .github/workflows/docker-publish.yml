@@ -7,6 +7,11 @@ on:
     tags:
       - 'v*.*.*'  # Triggers on version tags like v1.0.0
   workflow_dispatch:  # Allows manual trigger from GitHub UI
+    inputs:
+      refresh:
+        description: Rebuild every layer without the cache (newest OS packages, Node.js and Python packages)
+        type: boolean
+        default: false
 
 env:
   REGISTRY: ghcr.io
@@ -48,6 +53,22 @@ jobs:
             # Generate SHA tag for commits
             type=sha,prefix={{branch}}-
 
+      - name: Name the build cache
+        id: cache
+        # Image names must be lowercase
+        run: echo "ref=${REGISTRY}/${IMAGE_NAME,,}:buildcache" >> "$GITHUB_OUTPUT"
+
+      - name: Find the newest yt-dlp version
+        id: ytdlp
+        # The Dockerfile's yt-dlp step is reused from the cache until this value
+        # changes. If PyPI doesn't answer, use a value that is never cached, so
+        # the build itself installs the newest version.
+        run: |
+          version=$(curl -fsS --retry 5 --retry-all-errors --max-time 20 https://pypi.org/pypi/yt-dlp/json | jq -er .info.version) \
+            || version="run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "yt-dlp: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
         with:
@@ -56,8 +77,17 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Reusing a cached layer keeps its digest, so users don't download it
+          # again. The cache lives in the registry because GitHub's own cache
+          # expires after 7 days, and then a one-line fix is a full download.
+          # See docs/CI-CD-EXPLAINED.md for how updates still get in.
+          cache-from: type=registry,ref=${{ steps.cache.outputs.ref }}
+          # Only releases write it: a manual run on another branch must not
+          # replace the layers the next release reuses.
+          cache-to: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref={0},mode=max,image-manifest=true,ignore-error=true', steps.cache.outputs.ref) || '' }}
+          build-args: |
+            YT_DLP_VERSION=${{ steps.ytdlp.outputs.version }}
+          no-cache: ${{ inputs.refresh == true }}
           platforms: linux/amd64,linux/arm64  # Multi-architecture support
 
       - name: Image digest

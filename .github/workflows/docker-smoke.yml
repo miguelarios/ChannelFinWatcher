@@ -32,7 +32,10 @@ jobs:
           file: ./Dockerfile
           load: true
           tags: channelfinwatcher:smoke
-          cache-from: type=gha
+          # Layers of the published image (see docker-publish.yml), then this PR's own
+          cache-from: |
+            type=registry,ref=ghcr.io/miguelarios/channelfinwatcher:buildcache
+            type=gha
           cache-to: type=gha,mode=max
 
       - name: Run smoke test
