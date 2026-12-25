@@ -357,6 +357,7 @@ class TestVideoDownloadService:
         
         # Mock database queries for existing downloads
         mock_db.query.return_value.filter.return_value.first.return_value = None
+        mock_db.query.return_value.filter.return_value.all.return_value = []
         
         service = VideoDownloadService()
         success, count, error = service.process_channel_downloads(test_channel, mock_db)
