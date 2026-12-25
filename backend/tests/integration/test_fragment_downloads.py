@@ -138,13 +138,25 @@ def test_missing_fragment_is_a_failed_download(service, server, channel, db_sess
     # The cause, not yt-dlp's follow-up errors (which contain the video title)
     assert download.error_message == error
     assert 'HTTP Error 503' in error and 'Frag' not in error
-    # First try + 10 retries, in each of the within-run attempts
-    assert server.requests[5] == 11 * (1 + service.WITHIN_RUN_RETRIES)
+    # First try + 5 retries, in each of the within-run attempts
+    assert server.requests[5] == 6 * (1 + service.WITHIN_RUN_RETRIES)
+    # Finished fragments don't pile up in the temp folder
+    assert not [p for p in Path(service.temp_path).rglob('*') if p.is_file() and 'mp4' in p.name]
+
+
+def test_retry_after_failure_downloads_one_fragment_at_a_time(service, server, channel, db_session):
+    """If parallel requests got us rate-limited, a retry must be as gentle as before."""
+    server.failures[5] = 6
+    assert not service.download_video(VIDEO, channel, db_session)[0]
+    server.peak = 0
+    assert service.download_video(VIDEO, channel, db_session) == (True, None)
+    assert server.peak == 1
+    assert saved_bytes(db_session) == b''.join(FRAGMENTS)
 
 
 def test_next_attempt_does_not_trust_saved_fragment_index(service, server, channel, db_session):
     """yt-dlp can save a too high index while fragments download in parallel."""
-    server.failures[5] = 11
+    server.failures[5] = 6
     assert not service.download_video(VIDEO, channel, db_session)[0]
     ytdl_file, = Path(service.temp_path).rglob('*.ytdl')
     ytdl_file.write_text(json.dumps({'downloader': {'current_fragment': {'index': 8}}}))
@@ -158,15 +170,19 @@ def test_only_unsafe_leftovers_of_this_video_are_discarded(service):
     folder.mkdir()
     unsafe = ['a [abc-ef_hijk].f1.mp4.part', 'a [abc-ef_hijk].f1.mp4.ytdl']
     keep = ['a [abc-ef_hijk].f1.mp4.part-Frag7', 'a [abc-ef_hijk].f2.mp4.part',
+            'b [other_video].f1.mp4.part-Frag7',
             'b [other_video].f1.mp4.part', 'b [other_video].f1.mp4.ytdl']
     for name in unsafe + keep:
         (folder / name).touch()
     service._discard_fragment_resume_state(VIDEO['id'])
     assert sorted(p.name for p in folder.iterdir()) == sorted(keep)
 
+    service._discard_fragment_resume_state(VIDEO['id'], include_finished=True)
+    assert sorted(p.name for p in folder.iterdir()) == sorted(keep[1:])
+
 
 def test_retry_wait_is_bounded():
-    assert sum(VideoDownloadService._download_retry_delay(n=n) for n in range(10)) == 37.5
+    assert sum(VideoDownloadService._download_retry_delay(n=n) for n in range(5)) == 7.5
 
 
 def test_fragment_and_retry_options_are_known_to_ytdlp(service):
