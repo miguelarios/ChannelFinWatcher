@@ -89,6 +89,7 @@ class VideoDownloadService:
         # Base paths for media organization
         self.media_path = settings.media_dir
         self.temp_path = settings.temp_dir
+        self._videos_in_progress = {}  # video_id -> the call that is downloading it
 
         # Check if DEBUG logging is enabled for level-aware yt-dlp verbosity
         is_debug = logger.isEnabledFor(logging.DEBUG)
@@ -1041,7 +1042,7 @@ class VideoDownloadService:
 
         success, error = False, None
         for attempt in range(1, attempts + 1):
-            success, error = self.download_video(video_info, channel, db)
+            success, error = self._download_exclusively(video_info, channel, db)
 
             if success or not is_retryable_error(error):
                 break
@@ -1053,6 +1054,9 @@ class VideoDownloadService:
                 )
                 time.sleep(self.RETRY_BACKOFF_SECONDS)
 
+        if error == self.HANDLED_ELSEWHERE:
+            return success, error  # The record belongs to the other run
+
         # Update the retry budget on the download record
         download = db.query(Download).filter(
             Download.video_id == video_id,
@@ -1063,6 +1067,56 @@ class VideoDownloadService:
             db.commit()
 
         return success, error
+
+    def _download_exclusively(self, video_info: Dict, channel: Channel, db: Session) -> Tuple[bool, Optional[str]]:
+        """
+        Call download_video, unless another run is downloading the same video.
+
+        While that run copies the video to the library, its file looks exactly like
+        one that a killed app left behind, and must not be removed.
+        """
+        video_id, this_call = video_info['id'], object()
+        if self._videos_in_progress.setdefault(video_id, this_call) is not this_call:
+            return False, self.HANDLED_ELSEWHERE
+        try:
+            self._remove_cut_off_copy(video_id)
+            return self.download_video(video_info, channel, db)
+        finally:
+            del self._videos_in_progress[video_id]
+
+    def _remove_cut_off_copy(self, video_id: str):
+        """
+        Remove the library file of a video if the app was killed while copying it there.
+
+        yt-dlp copies a finished video from temp to the library and then deletes the temp
+        file. After a kill in between it would accept the cut-off file as complete. Without
+        that file it copies the finished one again. Nothing can get lost: the file is only
+        removed if the temp file contains all of it, and more.
+        """
+        for root, dirs, files in os.walk(self.temp_path):
+            for filename in files:
+                if f"[{video_id}]" not in filename or not filename.lower().endswith(self.VIDEO_EXTENSIONS):
+                    continue
+                finished = os.path.join(root, filename)
+                copy = os.path.join(self.media_path, os.path.relpath(finished, self.temp_path))
+                try:
+                    if self._is_beginning_of(copy, finished):
+                        os.remove(copy)
+                        logger.warning(f"Removed a copy that was cut off by a restart: {copy}")
+                except OSError as e:
+                    logger.warning(f"Could not check for a cut-off copy of {video_id}: {e}")
+
+    def _is_beginning_of(self, path: str, longer_path: str) -> bool:
+        """Whether a file is shorter than another one and has the same content up to its end."""
+        if not os.path.isfile(path) or os.path.islink(path) or os.path.islink(longer_path):
+            return False
+        if os.path.getsize(path) >= os.path.getsize(longer_path):
+            return False
+        with open(path, 'rb') as file, open(longer_path, 'rb') as longer_file:
+            while chunk := file.read(1024 * 1024):
+                if longer_file.read(len(chunk)) != chunk:
+                    return False
+        return True
 
     def download_video(self, video_info: Dict, channel: Channel, db: Session) -> Tuple[bool, Optional[str]]:
         """
