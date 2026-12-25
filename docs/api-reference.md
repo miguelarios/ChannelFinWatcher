@@ -97,6 +97,14 @@ running. → stats `{ found, missing, added, skipped, errors }`.
 Runs immediately when idle (**200**), or queues behind a running scheduled job
 (**202**, with queue `position`). 400 if the channel is disabled.
 
+By default the response is sent when the download is finished. With the query
+parameter `background=true` it is sent at once, with `status` `started` or
+`queued` (one manual download runs at a time, after a running scheduled job).
+While it waits or runs, the channel is listed in `manual_pending` of
+`GET /downloads/active`. The result is then the newest `download-history` record
+with an `id` above `last_history_id`. If there is none, or it is still `running`,
+the app was restarted and the request is lost.
+
 ---
 
 ## Downloads
@@ -106,6 +114,7 @@ Runs immediately when idle (**200**), or queues behind a running scheduled job
 | `GET` | `/api/v1/downloads` | Global download history across channels (filter + paginate). |
 | `GET` | `/api/v1/downloads/{id}` | One download record. |
 | `POST` | `/api/v1/downloads/{id}/retry` | Retry a failed download (resets its retry budget). |
+| `POST` | `/api/v1/downloads/retry-failed` | Retry all failed downloads in the background. |
 | `GET` | `/api/v1/downloads/active` | Snapshot of in-flight downloads with live progress. |
 | `GET` | `/api/v1/downloads/progress/stream` | Server-Sent Events stream of active-download snapshots. |
 | `GET` | `/api/v1/channels/{id}/downloads` | Per-channel download records (paginated). |
@@ -123,10 +132,28 @@ Only valid for `failed` downloads (else 400); 400 if the channel is disabled;
 immediately (with within-run retries), and returns
 `{ success, error_message, download }`.
 
+With the query parameter `background=true` the response is sent at once with
+`success: null`. The retry waits for a running scheduled job instead of
+returning 409, and then for other manual downloads.
+
+### `POST /api/v1/downloads/retry-failed`
+Query: `channel_id` (optional). → `{ queued }`. Retries the failed downloads of
+enabled channels in the background, newest first and one at a time. A video is
+skipped if its channel already holds as many newer videos as its limit, because
+the next cleanup would delete it again. A restart empties the queue.
+
+Progress of both kinds of background retry is in `retries` of
+`GET /downloads/active`: `{ pending, downloaded, failed, skipped }`, the ids still
+waiting or running and the outcomes since the first of them was queued. Nothing
+pending and all zero after a request: the app was restarted.
+
 ### `GET /api/v1/downloads/active`
 `{ active: [{ video_id, channel_id, channel_name, title, status, percent,
-downloaded_bytes, total_bytes, speed, eta_seconds, started_at }], count }`.
+downloaded_bytes, total_bytes, speed, eta_seconds, started_at }], count,
+manual_pending, retries }`.
 `status` is `starting` → `downloading` → `processing` (merge/embed).
+`manual_pending` lists the ids of channels with a waiting or running
+`background=true` download.
 
 ### `GET /api/v1/downloads/progress/stream`
 `text/event-stream`. Emits `data: {active, count}\n\n` once per second until the

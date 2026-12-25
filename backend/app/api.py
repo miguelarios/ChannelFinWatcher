@@ -1053,7 +1053,11 @@ async def get_recent_logs(
 # === DOWNLOAD ENDPOINTS (User Story 5) ===
 
 @router.post("/channels/{channel_id}/download", response_model=DownloadTriggerResponse)
-async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db)):
+async def trigger_channel_download(
+    channel_id: int,
+    background: bool = Query(False, description="Return at once and download in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually trigger download process for a specific channel.
 
@@ -1065,8 +1069,14 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     - If scheduler is running: Returns 202 Accepted and queues the request
     - If scheduler is idle: Returns 200 OK and executes immediately
 
+    With background=true the response is sent before the download runs. Status
+    is then "started" or "queued", and the result is the first record in
+    GET /channels/{id}/download-history with an id above last_history_id, once
+    the channel has left manual_pending in GET /downloads/active.
+
     Args:
         channel_id: Database ID of the channel to download from
+        background: Do not wait for the download to finish
         db: Database session dependency
 
     Returns:
@@ -1101,6 +1111,7 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     """
     from fastapi import Response
     from app.manual_trigger_queue import add_to_queue
+    from app import background_downloads
 
     # Find the channel
     channel = db.query(Channel).filter(Channel.id == channel_id).first()
@@ -1118,7 +1129,12 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
         ApplicationSettings.key == "scheduled_downloads_running"
     ).first()
 
-    if scheduler_running_flag and scheduler_running_flag.value == "true":
+    scheduler_running = bool(scheduler_running_flag and scheduler_running_flag.value == "true")
+
+    if background:
+        return background_downloads.start(db, channel_id, scheduler_running)
+
+    if scheduler_running:
         # Scheduler is running - queue this manual request
         logger.info(
             f"Scheduler is running, queueing manual download for channel {channel_id}"
@@ -1363,12 +1379,25 @@ async def get_active_downloads():
 
     Example:
         GET /api/v1/downloads/active
-        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1}
+        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1,
+                   "manual_pending": [3, 7],
+                   "retries": {"pending": [12], "downloaded": 4, "failed": 1, "skipped": 0}}
+
+    manual_pending lists the channels whose background download is waiting or
+    running, so a client notices when a restart dropped its request. retries does
+    the same for videos: pending are download ids, the counters are the outcomes
+    since the first of them was queued.
     """
     from app.progress_store import download_progress_store
+    from app import background_downloads
 
     active = download_progress_store.snapshot()
-    return {"active": active, "count": len(active)}
+    return {
+        "active": active,
+        "count": len(active),
+        "manual_pending": background_downloads.pending_channel_ids(),
+        "retries": background_downloads.retry_state(),
+    }
 
 
 async def _progress_event_stream(request: Request):
@@ -1472,8 +1501,37 @@ async def list_all_downloads(
     return GlobalDownloadList(downloads=downloads, total=total)
 
 
+@router.post("/downloads/retry-failed")
+async def retry_failed_downloads(
+    channel_id: Optional[int] = Query(None, description="Only retry videos of this channel"),
+    db: Session = Depends(get_db)
+):
+    """
+    Retry every failed download in the background, one at a time.
+
+    Answers at once. Videos of disabled channels are left out, and so are old
+    videos of a channel that already holds as many newer ones as its limit:
+    the next cleanup would delete them again. Progress and outcome are in
+    "retries" of GET /downloads/active.
+
+    Example:
+        POST /api/v1/downloads/retry-failed?channel_id=1
+        Response: {"queued": 12}
+    """
+    from app import background_downloads
+
+    download_ids = background_downloads.failed_download_ids(db, channel_id)
+    background_downloads.start_retries(download_ids)
+    logger.info(f"Queued {len(download_ids)} failed downloads for a retry")
+    return {"queued": len(download_ids)}
+
+
 @router.post("/downloads/{download_id}/retry", response_model=RetryDownloadResponse)
-def retry_download(download_id: int, db: Session = Depends(get_db)):
+def retry_download(
+    download_id: int,
+    background: bool = Query(False, description="Return at once and retry in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually retry a failed download.
 
@@ -1485,8 +1543,13 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
     retries becomes eligible again) and immediately attempts the download,
     including within-run retries for transient errors.
 
+    With background=true the response is sent before the retry runs, success is
+    null and a running scheduled job is waited for. Progress and outcome are in
+    "retries" of GET /downloads/active.
+
     Args:
         download_id: Database ID of the failed download
+        background: Do not wait for the retry to finish
         db: Database session dependency
 
     Returns:
@@ -1500,6 +1563,9 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
     Example:
         POST /api/v1/downloads/789/retry
     """
+    from anyio import from_thread
+    from app import background_downloads
+
     download = db.query(Download).filter(Download.id == download_id).first()
     if not download:
         raise HTTPException(status_code=404, detail="Download not found")
@@ -1515,6 +1581,11 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Channel for this download no longer exists")
     if not channel.enabled:
         raise HTTPException(status_code=400, detail="Channel is disabled")
+
+    if background:
+        # The queue belongs to the event loop, and this handler runs in a thread
+        from_thread.run_sync(background_downloads.start_retries, [download_id], True)
+        return RetryDownloadResponse(success=None, download=download)
 
     # Don't compete with a running scheduled job for the same channel/files.
     # Note: this is a best-effort check, not a lock — a scheduled job could

@@ -33,6 +33,17 @@ describe('/api/v1/downloads/[id]/retry proxy', () => {
     expect(res.json).toHaveBeenCalledWith(payload)
   })
 
+  it('uses the standard timeout for background retries', async () => {
+    ;(fetchBackend as jest.Mock).mockResolvedValue({ status: 200, data: {} })
+
+    await handler({ method: 'POST', query: { id: '7', background: 'true' } } as unknown as NextApiRequest, mockRes())
+
+    expect(fetchBackend).toHaveBeenCalledWith('/api/v1/downloads/7/retry?background=true', {
+      method: 'POST',
+      operationType: 'standard',
+    })
+  })
+
   it('relays backend 4xx responses unchanged', async () => {
     const payload = { detail: 'Download is not in failed state' }
     ;(fetchBackend as jest.Mock).mockResolvedValue({ status: 400, data: payload })
