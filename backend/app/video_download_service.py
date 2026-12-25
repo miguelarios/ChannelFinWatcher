@@ -128,7 +128,18 @@ class VideoDownloadService:
                 'upload_date:(?s)(?P<meta_DATE_RELEASED>.+)',
                 'uploader:%(meta_ARTIST)s'
             ],
-            'concurrent_fragments': 4,
+            # The API retries nothing by default (the CLI retries 10 times), and
+            # by default skips a fragment it can't get. Without these, one failed
+            # fragment leaves a hole in a video we then mark as completed.
+            'retries': 5,
+            'fragment_retries': 5,
+            'skip_unavailable_fragments': False,
+            # 0.5s, 1s, then 2s: short on purpose, because every broken video
+            # holds up the run. download_video_with_retry handles longer trouble.
+            'retry_sleep_functions': {
+                'http': self._download_retry_delay,
+                'fragment': self._download_retry_delay,
+            },
             'ignoreerrors': True,  # Continue on individual video errors
             # Level-aware logging: verbose only in DEBUG mode, quiet in INFO mode
             'quiet': not is_debug,           # Suppress output unless DEBUG
@@ -189,6 +200,26 @@ class VideoDownloadService:
             logger.info(f"[VideoDownloadService] Using cookies file for video discovery: {self.cookie_file}")
         else:
             logger.warning(f"[VideoDownloadService] Cookies file not found for video discovery at {self.cookie_file}")
+
+    @staticmethod
+    def _download_retry_delay(n: int) -> float:
+        """Seconds yt-dlp waits before retry number n (0-based) of one request."""
+        return min(0.5 * 2 ** n, 2)
+
+    def _discard_partial_fragments(self, video_id: str) -> None:
+        """
+        Delete the half-finished fragmented download of this video from temp.
+
+        Single-file partials (.part without a .ytdl file) stay: a later run can
+        continue them.
+        """
+        temp = Path(self.temp_path)
+        for ytdl_file in temp.rglob(f"*[[]{video_id}]*.ytdl"):
+            # The .part goes first: yt-dlp would append to one that has no .ytdl
+            ytdl_file.with_suffix('.part').unlink(missing_ok=True)
+            ytdl_file.unlink(missing_ok=True)
+        for fragment in temp.rglob(f"*[[]{video_id}]*.part-Frag*"):
+            fragment.unlink(missing_ok=True)
 
     def _filter_shorts(self, info, *, incomplete):
         """
@@ -1007,6 +1038,14 @@ class VideoDownloadService:
                     f"(attempt {attempt}/{attempts}), retrying in {self.RETRY_BACKOFF_SECONDS}s: {error}"
                 )
                 time.sleep(self.RETRY_BACKOFF_SECONDS)
+
+        if not success:
+            # Out of attempts for this run: a video that never succeeds must not
+            # leave up to its full size in the temp folder
+            try:
+                self._discard_partial_fragments(video_id)
+            except OSError as e:
+                logger.warning(f"Could not clean up temp fragments of video {video_id}: {e}")
 
         # Update the retry budget on the download record
         download = db.query(Download).filter(
