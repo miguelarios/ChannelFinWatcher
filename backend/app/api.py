@@ -20,6 +20,7 @@ from app.youtube_service import youtube_service
 from app.metadata_service import metadata_service
 from app.video_download_service import video_download_service
 from app.scheduled_download_job import cleanup_old_videos
+from app.nfo_backfill_service import waits_for_nfo_writes
 from app.utils import update_channel_in_yaml, remove_channel_from_yaml, sync_setting_to_yaml, get_default_video_limit as get_default_limit_setting, get_default_quality_preset, channel_dir_name
 from app.time_utils import utc_now, utc_from_timestamp
 from app.schemas import (
@@ -583,6 +584,7 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
 
 
 @router.delete("/channels/{channel_id}")
+@waits_for_nfo_writes
 async def delete_channel(
     channel_id: int, 
     delete_media: bool = False,
@@ -1855,7 +1857,6 @@ async def start_nfo_backfill():
             "message": "NFO backfill job started"
         }
     """
-    import asyncio
     from app.nfo_backfill_service import nfo_backfill_service
 
     try:
@@ -1867,9 +1868,8 @@ async def start_nfo_backfill():
         total_channels = nfo_backfill_service.get_channels_needing_backfill()
 
         # Start backfill in background (fire and forget)
-        # Why asyncio.create_task? Allows API to return immediately while job runs
-        # This follows the pattern from scheduled_download_job.py
-        asyncio.create_task(nfo_backfill_service.start_backfill())
+        # Why in the background? Allows API to return immediately while job runs
+        nfo_backfill_service.start_in_background()
 
         return {
             "status": "started",
@@ -1932,7 +1932,6 @@ async def resume_nfo_backfill():
             "message": "NFO backfill job resumed"
         }
     """
-    import asyncio
     from app.nfo_backfill_service import nfo_backfill_service
 
     try:
@@ -1944,7 +1943,7 @@ async def resume_nfo_backfill():
             }
 
         # Resume in background (fire and forget)
-        asyncio.create_task(nfo_backfill_service.resume())
+        nfo_backfill_service.resume_in_background()
 
         return {
             "status": "resumed",

@@ -21,6 +21,7 @@ import os
 import json
 import logging
 import shutil
+import threading
 from pathlib import Path
 from datetime import datetime
 from typing import Optional, Tuple, Dict, List
@@ -30,6 +31,10 @@ from xml.dom import minidom
 from app.media_layout import episode_numbers, parse_season_dir
 
 logger = logging.getLogger(__name__)
+
+# A download and an NFO job can write the same NFO file at the same moment.
+# They would share its .tmp path, so only one write may be in progress.
+_write_lock = threading.Lock()
 
 
 class NFOService:
@@ -586,28 +591,30 @@ class NFOService:
             xml_content: UTF-8 encoded XML bytes
 
         Raises:
-            IOError: If file write fails (caller handles exception)
+            IOError: If file write fails or the parent directory is missing
+                (caller handles exception)
         """
         temp_path = f"{nfo_path}.tmp"
 
-        try:
-            # Create parent directory if it doesn't exist
-            # Why? Season.nfo directory might not exist yet
-            os.makedirs(os.path.dirname(nfo_path), exist_ok=True)
+        with _write_lock:
+            try:
+                # Why not create a missing parent directory? NFOs always go next to
+                # existing media, so a missing one means the video or channel was
+                # just deleted, and creating it would bring back an empty folder
 
-            # Write to temp file in binary mode (xml_content is bytes)
-            with open(temp_path, 'wb') as f:
-                f.write(xml_content)
+                # Write to temp file in binary mode (xml_content is bytes)
+                with open(temp_path, 'wb') as f:
+                    f.write(xml_content)
 
-            # Atomic rename (overwrites existing file)
-            # Why atomic? Prevents corrupted NFO files if interrupted
-            os.rename(temp_path, nfo_path)
+                # Atomic rename (overwrites existing file)
+                # Why atomic? Prevents corrupted NFO files if interrupted
+                os.rename(temp_path, nfo_path)
 
-        except Exception as e:
-            # Clean up temp file on error
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-            raise IOError(f"Failed to write NFO file {nfo_path}: {e}")
+            except Exception as e:
+                # Clean up temp file on error
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                raise IOError(f"Failed to write NFO file {nfo_path}: {e}")
 
 
 # =========================================================================
