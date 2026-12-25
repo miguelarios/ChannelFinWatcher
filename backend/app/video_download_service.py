@@ -13,8 +13,10 @@ from app.models import Channel, Download, DownloadHistory
 from app.config import get_settings
 from app.utils import (
     channel_dir_name,
+    is_connection_failure,
     is_retryable_error,
     YtdlpErrorCapture,
+    YOUTUBE_UNREACHABLE,
     friendly_download_error,
 )
 from app.nfo_service import get_nfo_service
@@ -785,6 +787,9 @@ class VideoDownloadService:
         """
         Query channel for recent videos using robust fallback approach.
 
+        If YouTube can't be reached at all, only the first strategy is tried: the
+        others use the same host, and each can take minutes to time out.
+
         This method tries multiple extraction strategies in order:
         1. Channel /videos tab - excludes shorts and live streams naturally
         2. Uploads playlist (UC -> UU conversion) - fallback, includes all content
@@ -808,6 +813,8 @@ class VideoDownloadService:
         cookies_applied = os.path.exists(self.cookie_file)
         logger.info(f"Discovering videos for channel {channel_id or 'from URL'} (limit: {limit})")
         
+        failure = "Could not extract videos using any method"
+
         # Define fallback URLs to try in order
         fallback_attempts = []
 
@@ -854,6 +861,9 @@ class VideoDownloadService:
                 opts = self.query_opts.copy()
                 opts['playlistend'] = limit
                 opts.update(attempt['opts_override'])
+                # ignoreerrors hides the reason of a failure; the capture keeps it
+                capture = YtdlpErrorCapture(logger)
+                opts['logger'] = capture
 
                 logger.info(f"Attempt {attempt_num}/{len(fallback_attempts)}: Trying {attempt['description']} - {attempt['url']}")
 
@@ -861,7 +871,10 @@ class VideoDownloadService:
                     info = ydl.extract_info(attempt['url'], download=False)
 
                     if not info:
-                        logger.warning(f"Attempt {attempt_num}: No info returned")
+                        logger.warning(f"Attempt {attempt_num}: No info returned - {' | '.join(capture.errors)}")
+                        if is_connection_failure(capture.errors):
+                            failure = YOUTUBE_UNREACHABLE
+                            break
                         continue
                     
                     # Log extraction details
@@ -948,8 +961,8 @@ class VideoDownloadService:
                 continue
         
         # All fallbacks failed
-        logger.error("All extraction attempts failed")
-        return False, [], "Could not extract videos using any method"
+        logger.error(f"Video discovery failed: {failure}")
+        return False, [], failure
     
     def format_for_quality(self, quality_preset: Optional[str]) -> str:
         """

@@ -21,6 +21,7 @@ from app.scheduled_download_job import (
 from app.models import Channel, DownloadHistory, ApplicationSettings, Download
 from app.overlap_prevention import JobAlreadyRunningError
 from app.time_utils import utc_now
+from app.utils import YOUTUBE_UNREACHABLE
 
 
 class TestScheduledDownloadJob:
@@ -162,6 +163,38 @@ class TestScheduledDownloadJob:
 
             # Verify queue was processed
             mock_process_queue.assert_called_once()
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcomes, expected_attempts", [
+        # Outage: three channels in a row are enough to give up on the run
+        ([YOUTUBE_UNREACHABLE] * 6, 3),
+        # Any other outcome in between proves the network works
+        ([YOUTUBE_UNREACHABLE, YOUTUBE_UNREACHABLE, None, YOUTUBE_UNREACHABLE, YOUTUBE_UNREACHABLE, "Other"], 6),
+    ])
+    @patch('app.notification_service.send_notification')
+    @patch('app.scheduled_download_job.cleanup_old_videos', new_callable=AsyncMock, return_value=0)
+    @patch('app.scheduled_download_job.SessionLocal')
+    @patch('app.scheduled_download_job._process_channel_with_recovery')
+    async def test_job_gives_up_when_youtube_is_unreachable(
+            self, mock_process, mock_session_local, mock_cleanup, mock_notify,
+            outcomes, expected_attempts, db_session):
+        """Test that a dead network ends the run, with every channel still accounted for."""
+        for i in range(6):
+            db_session.add(Channel(url=f"https://www.youtube.com/@c{i}", channel_id=f"UC{i}", name=f"C{i}"))
+        db_session.commit()
+        mock_session_local.return_value = db_session
+        mock_process.side_effect = [(error is None, 0, error) for error in outcomes]
+
+        await scheduled_download_job()
+
+        assert mock_process.call_count == expected_attempts
+        # Channels that were not tried get their own failed row
+        rows = db_session.query(DownloadHistory).all()
+        assert [row.error_message for row in rows] == [
+            f"Not checked: {YOUTUBE_UNREACHABLE}"] * (6 - expected_attempts)
+        failed = 6 - outcomes.count(None)
+        assert mock_notify.call_args[0][2].startswith(f"{failed} of 6 channels failed")
 
 
 class TestProcessChannelWithRecovery:

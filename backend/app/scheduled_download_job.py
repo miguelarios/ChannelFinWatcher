@@ -34,7 +34,7 @@ from app.database import SessionLocal
 from app.models import Channel, ApplicationSettings, DownloadHistory, Download
 from app.video_download_service import video_download_service
 from app.overlap_prevention import scheduler_lock, JobAlreadyRunningError
-from app.utils import is_retryable_error
+from app.utils import YOUTUBE_UNREACHABLE, is_retryable_error
 from app.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
@@ -108,7 +108,19 @@ async def scheduled_download_job():
             logger.info(f"Processing {len(channels)} enabled channels")
 
             # Process each channel with individual error handling
+            # Give up on the run after this many channels in a row couldn't reach YouTube.
+            # Each was already retried after 30 s, so this rides out a short outage; more
+            # than one, so a problem with a single channel can't block those after it.
+            max_unreachable = 3
+            unreachable_in_a_row = 0
             for channel in channels:
+                if unreachable_in_a_row >= max_unreachable:
+                    # Without a network each channel takes minutes to time out, and
+                    # the lock would block later runs long after it is back
+                    downloaded_summary["failed_channels"] += 1
+                    _create_failed_history_record(channel.id, f"Not checked: {YOUTUBE_UNREACHABLE}", db)
+                    continue
+
                 channel_start_time = utc_now()
 
                 try:
@@ -118,6 +130,10 @@ async def scheduled_download_job():
                     success, videos_downloaded, error_message = await _process_channel_with_recovery(
                         channel, db
                     )
+
+                    unreachable_in_a_row = unreachable_in_a_row + 1 if error_message == YOUTUBE_UNREACHABLE else 0
+                    if unreachable_in_a_row == max_unreachable:
+                        logger.error(f"{YOUTUBE_UNREACHABLE}: not checking the remaining channels in this run")
 
                     if success:
                         downloaded_summary["successful_channels"] += 1

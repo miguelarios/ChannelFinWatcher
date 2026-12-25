@@ -143,6 +143,10 @@ variables, not YAML — see [§7 Tech Stack](#7-tech-stack) and the
   (`POST /downloads/{id}/retry`) resets the counter.
 - **Channel level**: the scheduled job retries a whole channel on transient
   errors and isolates failures so one bad channel never stops the run.
+- **YouTube unreachable**: discovery skips its remaining strategies when no
+  answer comes back at all, and a scheduled run gives up after three such
+  channels in a row. The others get a "Not checked" failure in the history and
+  are tried again at the next run.
 
 #### Overlap Prevention
 - A database-flag lock (`application_settings`, `{job}_running` keys) prevents

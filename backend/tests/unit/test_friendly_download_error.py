@@ -10,7 +10,7 @@ import logging
 import pytest
 import yt_dlp
 
-from app.utils import YtdlpErrorCapture, friendly_download_error, is_retryable_error
+from app.utils import YtdlpErrorCapture, friendly_download_error, is_connection_failure, is_retryable_error
 
 
 class TestFriendlyDownloadError:
@@ -259,3 +259,14 @@ class TestRealYtdlpDispatch:
         ydl.report_error("Sign in to confirm you're not a bot")
 
         assert "cookies" in friendly_download_error(cap.messages).lower()
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("Unable to download API page: Read timed out. (caused by TransportError('Read timed out.'))", True),
+    ("Unable to download API page: Connection refused (caused by TransportError('Connection refused'))", True),
+    ("Unable to download API page: Unable to connect to proxy (caused by ProxyError('Unable to connect'))", True),
+    ("Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429>)", False),
+    ("This channel does not exist", False),
+])
+def test_connection_failure_means_no_answer(line, expected):
+    assert is_connection_failure([f"ERROR: [youtube:tab] UC1: {line}"]) is expected
