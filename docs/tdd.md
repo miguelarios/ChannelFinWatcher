@@ -154,6 +154,11 @@ variables, not YAML — see [§7 Tech Stack](#7-tech-stack) and the
   still recorded in `download_history`.
 - Invalid channels: deleted/private channels are handled gracefully.
 - All blocking yt-dlp/ffmpeg/filesystem work runs off the async event loop.
+- Stopping the app aborts a running transfer at its next progress report, so the
+  container stops within a few seconds. The video is recorded as failed without
+  using up a retry; the next run continues from the partial file. Merging a
+  finished download is not cut off. Videos left "downloading" by a killed
+  process are marked as failed at the next startup.
 
 #### Live Progress Capabilities
 - **Progress store**: yt-dlp `progress_hooks` write percent/speed/ETA for each

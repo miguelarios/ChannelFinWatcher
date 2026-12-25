@@ -1,7 +1,9 @@
 """Video download service for YouTube channels using yt-dlp."""
+import asyncio
 import os
 import logging
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -23,6 +25,29 @@ from app.progress_store import download_progress_store
 from app.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
+
+# Error of a video or run that was cut off because the app stopped
+INTERRUPTED_ERROR = "Interrupted by a restart of the app."
+
+
+def mark_interrupted_downloads(db: Session) -> int:
+    """
+    Mark downloads that a killed process left behind as failed.
+
+    Called at startup, when nothing can be downloading yet. Otherwise they stay
+    "downloading" forever, and only failed videos have a Retry button.
+
+    Returns:
+        Number of videos marked
+    """
+    videos = db.query(Download).filter(Download.status == 'downloading').update(
+        {'status': 'failed', 'file_exists': False, 'error_message': INTERRUPTED_ERROR}
+    )
+    db.query(DownloadHistory).filter(DownloadHistory.status == 'running').update(
+        {'status': 'failed', 'error_message': INTERRUPTED_ERROR, 'completed_at': utc_now()}
+    )
+    db.commit()
+    return videos
 
 
 class VideoDownloadService:
@@ -86,6 +111,9 @@ class VideoDownloadService:
         # Base paths for media organization
         self.media_path = settings.media_dir
         self.temp_path = settings.temp_dir
+
+        self._stopping = threading.Event()
+        self._running_threads = set()  # Threads inside process_channel_downloads
 
         # Check if DEBUG logging is enabled for level-aware yt-dlp verbosity
         is_debug = logger.isEnabledFor(logging.DEBUG)
@@ -263,6 +291,32 @@ class VideoDownloadService:
         
         return None
     
+    async def stop(self, timeout: float = 4):
+        """
+        End running channel downloads because the app is shutting down.
+
+        Python cannot stop a thread from outside, and the process only exits
+        when its threads have ended. A download therefore ends itself at its
+        next progress report. Merging and moving a finished file is not cut
+        off, because that would leave a broken file in the media folder.
+
+        Args:
+            timeout: Seconds to wait for the runs to record their result. Must
+                stay below the 10 seconds after which supervisord and Docker
+                kill the process.
+        """
+        self._stopping.set()
+        for _ in range(int(timeout / 0.1)):
+            if not self._running_threads:
+                return
+            await asyncio.sleep(0.1)
+        logger.warning("Shutting down although a download is still busy")
+
+    def _raise_if_stopping(self):
+        """Abort during a shutdown; yt-dlp passes this exception on to us."""
+        if self._stopping.is_set():
+            raise yt_dlp.utils.DownloadCancelled(INTERRUPTED_ERROR)
+
     def should_download_video(self, video_id: str, channel: Channel, db: Session) -> Tuple[bool, Optional[Download]]:
         """
         Determine if a video should be downloaded based on database and disk state.
@@ -1044,6 +1098,7 @@ class VideoDownloadService:
                 Download.channel_id == channel.id
             ).first()
             
+            self._raise_if_stopping()
             if existing_download and existing_download.status == 'completed':
                 logger.info(f"Video {video_id} already downloaded successfully")
                 return True, None
@@ -1084,6 +1139,7 @@ class VideoDownloadService:
             error_capture = YtdlpErrorCapture(logger)
             opts['logger'] = error_capture
             video_url = f"https://www.youtube.com/watch?v={video_id}"
+            opts['progress_hooks'].append(lambda _: self._raise_if_stopping())
 
             # Verify the cookie file referenced in options is still present on disk
             # (it can be deleted/rotated between service startup and download time)
@@ -1231,6 +1287,19 @@ class VideoDownloadService:
 
             return False, error_msg
             
+        except yt_dlp.utils.DownloadCancelled:
+            if 'download' in locals():
+                logger.info(f"Download interrupted by shutdown: {video_title} ({video_id})")
+                download.status = 'failed'
+                download.file_exists = False
+                download.error_message = INTERRUPTED_ERROR
+                db.commit()
+
+            # Ends the whole run. As an ordinary failure it would cost the video
+            # one of its automatic retries, the job would go on with the next
+            # channel, and the user would get a failure notification.
+            raise asyncio.CancelledError(INTERRUPTED_ERROR)
+
         except Exception as e:
             # Deliberately NOT run through friendly_download_error(): that
             # translator is tuned for yt-dlp's failure vocabulary, whereas this
@@ -1267,7 +1336,13 @@ class VideoDownloadService:
 
         Returns:
             Tuple of (success, videos_downloaded, error_message)
+
+        Raises:
+            asyncio.CancelledError: If the app is shutting down
         """
+        if self._stopping.is_set():
+            raise asyncio.CancelledError(INTERRUPTED_ERROR)
+
         logger.info(f"Starting download process for '{channel.name}' (limit: {channel.limit})")
 
         if not channel.enabled:
@@ -1286,6 +1361,7 @@ class VideoDownloadService:
         db.add(history)
         db.commit()
         
+        self._running_threads.add(threading.get_ident())
         try:
             # Get recent videos using flat-playlist approach with channel ID
             success, videos, error = self.get_recent_videos(channel.url, channel.limit, channel.channel_id)
@@ -1378,6 +1454,15 @@ class VideoDownloadService:
 
             return True, downloaded_count, None
             
+        except asyncio.CancelledError:
+            history.videos_downloaded = downloaded_count
+            history.videos_skipped = skipped_count
+            history.status = 'failed'
+            history.error_message = INTERRUPTED_ERROR
+            history.completed_at = utc_now()
+            db.commit()
+            raise
+
         except Exception as e:
             error_msg = str(e)
             logger.error(f"Unexpected error processing channel {channel.name}: {error_msg}")
@@ -1389,6 +1474,8 @@ class VideoDownloadService:
             db.commit()
             
             return False, 0, error_msg
+        finally:
+            self._running_threads.discard(threading.get_ident())
     
     def _make_filesystem_safe(self, name: str, max_length: int = 100) -> str:
         """
