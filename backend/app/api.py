@@ -8,9 +8,9 @@ import logging
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.database import get_db
 from app.config import get_settings
@@ -1276,23 +1276,21 @@ async def get_dashboard(db: Session = Depends(get_db)):
     ).group_by(Download.channel_id).all()
     stats_by_channel = {row.channel_id: row for row in aggregates}
 
-    # Most recent download run per channel (greatest run_date via self-join)
-    latest_run_subquery = db.query(
-        DownloadHistory.channel_id,
-        func.max(DownloadHistory.run_date).label("max_run_date"),
-    ).group_by(DownloadHistory.channel_id).subquery()
-
+    # Most recent download run per channel. The correlated top-1 subquery reads
+    # one entry of idx_history_channel_date per channel. A GROUP BY max(run_date)
+    # would scan every run ever recorded, and history rows are never purged.
+    # Tie-break identical run_dates by highest id so the result is deterministic.
+    history = aliased(DownloadHistory)
+    latest_run_id = select(history.id).where(
+        history.channel_id == Channel.id,
+        history.run_date.isnot(None),
+    ).order_by(
+        history.run_date.desc(), history.id.desc()
+    ).limit(1).correlate(Channel).scalar_subquery()
     latest_runs = db.query(DownloadHistory).join(
-        latest_run_subquery,
-        (DownloadHistory.channel_id == latest_run_subquery.c.channel_id)
-        & (DownloadHistory.run_date == latest_run_subquery.c.max_run_date),
+        Channel, DownloadHistory.id == latest_run_id
     ).all()
-    # Tie-break identical run_dates by highest id so the result is deterministic
-    run_by_channel = {}
-    for run in latest_runs:
-        existing = run_by_channel.get(run.channel_id)
-        if existing is None or run.id > existing.id:
-            run_by_channel[run.channel_id] = run
+    run_by_channel = {run.channel_id: run for run in latest_runs}
 
     items = []
     total_videos = 0
@@ -1454,10 +1452,15 @@ async def list_all_downloads(
     if status is not None:
         query = query.filter(Download.status == status)
 
-    query = query.order_by(Download.created_at.desc())
+    # Count before adding ORDER BY: query.count() on the ordered query would sort
+    # every row (all columns) just to count them.
+    total = query.with_entities(func.count(Download.id)).scalar()
 
-    total = query.count()
-    rows = query.offset(offset).limit(limit).all()
+    # Newest first by id, not created_at. Every insert stamps created_at with the
+    # current time, so ids are assigned in the same order, and SQLite can walk the
+    # primary key (or a filter's index) backwards. There is no index on created_at,
+    # so ordering by it sorts all matching rows for every page.
+    rows = query.order_by(Download.id.desc()).offset(offset).limit(limit).all()
 
     downloads = []
     for download, channel_name in rows:
