@@ -1380,10 +1380,13 @@ async def get_active_downloads():
     Example:
         GET /api/v1/downloads/active
         Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1,
-                   "manual_pending": [3, 7]}
+                   "manual_pending": [3, 7],
+                   "retries": {"pending": [12], "downloaded": 4, "failed": 1, "skipped": 0}}
 
     manual_pending lists the channels whose background download is waiting or
-    running, so a client notices when a restart dropped its request.
+    running, so a client notices when a restart dropped its request. retries does
+    the same for videos: pending are download ids, the counters are the outcomes
+    since the first of them was queued.
     """
     from app.progress_store import download_progress_store
     from app import background_downloads
@@ -1393,6 +1396,7 @@ async def get_active_downloads():
         "active": active,
         "count": len(active),
         "manual_pending": background_downloads.pending_channel_ids(),
+        "retries": background_downloads.retry_state(),
     }
 
 
@@ -1497,8 +1501,37 @@ async def list_all_downloads(
     return GlobalDownloadList(downloads=downloads, total=total)
 
 
+@router.post("/downloads/retry-failed")
+async def retry_failed_downloads(
+    channel_id: Optional[int] = Query(None, description="Only retry videos of this channel"),
+    db: Session = Depends(get_db)
+):
+    """
+    Retry every failed download in the background, one at a time.
+
+    Answers at once. Videos of disabled channels are left out, and so are old
+    videos of a channel that already holds as many newer ones as its limit:
+    the next cleanup would delete them again. Progress and outcome are in
+    "retries" of GET /downloads/active.
+
+    Example:
+        POST /api/v1/downloads/retry-failed?channel_id=1
+        Response: {"queued": 12}
+    """
+    from app import background_downloads
+
+    download_ids = background_downloads.failed_download_ids(db, channel_id)
+    background_downloads.start_retries(download_ids)
+    logger.info(f"Queued {len(download_ids)} failed downloads for a retry")
+    return {"queued": len(download_ids)}
+
+
 @router.post("/downloads/{download_id}/retry", response_model=RetryDownloadResponse)
-def retry_download(download_id: int, db: Session = Depends(get_db)):
+def retry_download(
+    download_id: int,
+    background: bool = Query(False, description="Return at once and retry in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually retry a failed download.
 
@@ -1510,8 +1543,13 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
     retries becomes eligible again) and immediately attempts the download,
     including within-run retries for transient errors.
 
+    With background=true the response is sent before the retry runs, success is
+    null and a running scheduled job is waited for. Progress and outcome are in
+    "retries" of GET /downloads/active.
+
     Args:
         download_id: Database ID of the failed download
+        background: Do not wait for the retry to finish
         db: Database session dependency
 
     Returns:
@@ -1525,6 +1563,9 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
     Example:
         POST /api/v1/downloads/789/retry
     """
+    from anyio import from_thread
+    from app import background_downloads
+
     download = db.query(Download).filter(Download.id == download_id).first()
     if not download:
         raise HTTPException(status_code=404, detail="Download not found")
@@ -1540,6 +1581,11 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Channel for this download no longer exists")
     if not channel.enabled:
         raise HTTPException(status_code=400, detail="Channel is disabled")
+
+    if background:
+        # The queue belongs to the event loop, and this handler runs in a thread
+        from_thread.run_sync(background_downloads.start_retries, [download_id], True)
+        return RetryDownloadResponse(success=None, download=download)
 
     # Don't compete with a running scheduled job for the same channel/files.
     # Note: this is a best-effort check, not a lock — a scheduled job could

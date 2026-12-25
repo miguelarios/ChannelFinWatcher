@@ -173,7 +173,7 @@ class GlobalDownloadList(BaseModel):
 
 class RetryDownloadResponse(BaseModel):
     """Response for manually retrying a failed download."""
-    success: bool = Field(..., description="Whether the retry succeeded")
+    success: Optional[bool] = Field(..., description="Whether the retry succeeded (null with background=true)")
     error_message: Optional[str] = Field(None, description="Error message if the retry failed")
     download: Download = Field(..., description="The download record after the retry attempt")
 

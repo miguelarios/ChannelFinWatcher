@@ -1,5 +1,5 @@
 import React from 'react'
-import { render, screen, waitFor, fireEvent, within } from '@testing-library/react'
+import { act, render, screen, waitFor, fireEvent, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { DownloadHistory } from '../../components/DownloadHistory'
 
@@ -130,7 +130,7 @@ describe('DownloadHistory Component', () => {
     })
 
     // Only the failed download (id=2) gets a Retry button
-    const retryButtons = screen.getAllByRole('button', { name: /retry/i })
+    const retryButtons = screen.getAllByRole('button', { name: 'Retry' })
     expect(retryButtons).toHaveLength(1)
 
     fireEvent.click(retryButtons[0])
@@ -140,41 +140,112 @@ describe('DownloadHistory Component', () => {
         (call) => String(call[0]).includes('/retry')
       )
       expect(retryCall).toBeDefined()
-      expect(retryCall[0]).toBe('/api/v1/downloads/2/retry')
+      expect(retryCall[0]).toBe('/api/v1/downloads/2/retry?background=true')
       expect(retryCall[1]?.method).toBe('POST')
     })
   })
 
-  it('surfaces an error when the retry fails again', async () => {
-    global.fetch = jest.fn((url: string, options?: RequestInit) => {
-      if (url.startsWith('/api/v1/channels')) {
-        return Promise.resolve({
-          ok: true,
-          json: () => Promise.resolve({ channels: mockChannels, total: 2, enabled: 2 }),
-        })
-      }
-      if (url.includes('/retry') && options?.method === 'POST') {
-        return Promise.resolve({
-          ok: true,
-          json: () => Promise.resolve({ success: false, error_message: 'Still unavailable', download: {} }),
-        })
-      }
-      return Promise.resolve({
-        ok: true,
-        json: () => Promise.resolve({ downloads: mockDownloads, total: 2 }),
-      })
-    }) as jest.Mock
+  describe('background retries', () => {
+    const failed = [2, 3, 4].map((id) => ({
+      ...mockDownloads[1], id, video_id: `vid${id}`, title: `Broken ${id}`, status: 'failed',
+    }))
+    const idle = { pending: [] as number[], downloaded: 0, failed: 0, skipped: 0 }
+    let retries: typeof idle
+    let answerRetry: boolean
 
-    render(<DownloadHistory />)
+    const calls = (part: string) =>
+      (global.fetch as jest.Mock).mock.calls.filter((call) => String(call[0]).includes(part))
+    const row = (title: string) => within(screen.getByText(title).closest('tr')!)
+    const nextPoll = () => act(async () => { await jest.advanceTimersByTimeAsync(3000) })
+    const open = async () => {
+      render(<DownloadHistory />)
+      await act(async () => { await jest.advanceTimersByTimeAsync(0) })
+    }
 
-    await waitFor(() => {
-      expect(screen.getByText('Second Video')).toBeInTheDocument()
+    beforeEach(() => {
+      jest.useFakeTimers()
+      retries = idle
+      answerRetry = true
+      const json = (data: object) => Promise.resolve({ ok: true, json: () => Promise.resolve(data) })
+      global.fetch = jest.fn((url: string) => {
+        if (url.startsWith('/api/v1/channels')) return json({ channels: mockChannels })
+        if (url.includes('/active')) return json({ active: [], count: 0, retries })
+        if (url.includes('/retry')) return answerRetry ? json({ queued: 3 }) : new Promise(() => {})
+        return json({ downloads: failed, total: 3 })
+      }) as jest.Mock
+    })
+    afterEach(() => jest.useRealTimers())
+
+    it('lets the user retry other videos while a retry is running', async () => {
+      answerRetry = false
+      await open()
+      for (const title of ['Broken 2', 'Broken 3', 'Broken 4']) {
+        fireEvent.click(row(title).getByRole('button', { name: 'Retry' }))
+      }
+
+      expect(calls('/retry').map((call) => call[0])).toEqual(
+        [2, 3, 4].map((id) => `/api/v1/downloads/${id}/retry?background=true`)
+      )
+      expect(row('Broken 2').getByRole('button', { name: 'Retrying...' })).toBeDisabled()
+      expect(row('Broken 4').getByRole('button', { name: 'Queued' })).toBeDisabled()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: /retry/i }))
+    it('retries all failed videos of the selected channel and reports the outcome', async () => {
+      await open()
+      fireEvent.change(screen.getByLabelText('Channel'), { target: { value: '2' } })
+      await act(async () => { await jest.advanceTimersByTimeAsync(0) })
+      retries = { ...idle, pending: [2, 3, 4] }
+      fireEvent.click(screen.getByRole('button', { name: 'Retry all failed' }))
+      await nextPoll()
 
-    await waitFor(() => {
-      expect(screen.getByText(/Retry of "Second Video" failed: Still unavailable/)).toBeInTheDocument()
+      expect(calls('/retry').map((call) => [call[0], call[1].method])).toEqual([
+        ['/api/v1/downloads/retry-failed?channel_id=2', 'POST'],
+      ])
+      expect(screen.getByRole('status')).toHaveTextContent('3 left')
+      expect(screen.queryByRole('button', { name: 'Retry all failed' })).not.toBeInTheDocument()
+
+      const lists = calls('/downloads?').length
+      await nextPoll()
+      expect(calls('/downloads?')).toHaveLength(lists) // nothing new, so no reload
+
+      retries = { ...idle, pending: [4], downloaded: 2 }
+      await nextPoll()
+      expect(screen.getByRole('status')).toHaveTextContent('1 left')
+      expect(calls('/downloads?')).toHaveLength(lists + 1)
+      expect(screen.getByRole('table')).toBeInTheDocument() // updated in place
+
+      retries = { pending: [], downloaded: 2, failed: 1, skipped: 0 }
+      await nextPoll()
+      expect(screen.getByText('Retry finished: 2 downloaded, 1 failed')).toBeInTheDocument()
+      expect(row('Broken 2').getByRole('button', { name: 'Retry' })).toBeEnabled()
+
+      const polls = calls('/active').length
+      await nextPoll()
+      expect(calls('/active')).toHaveLength(polls) // polling stopped
+    })
+
+    it('picks up running retries when the view opens and notices a restart', async () => {
+      retries = { ...idle, pending: [3, 4], downloaded: 1 }
+      await open()
+      expect(screen.getByRole('status')).toHaveTextContent('2 left')
+      expect(row('Broken 4').getByRole('button', { name: 'Queued' })).toBeDisabled()
+
+      retries = idle
+      await nextPoll()
+      expect(screen.getByText(/interrupted by a restart/)).toBeInTheDocument()
+      expect(row('Broken 4').getByRole('button', { name: 'Retry' })).toBeEnabled()
+    })
+
+    it('shows why a retry was refused', async () => {
+      await open()
+      ;(global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: false, json: () => Promise.resolve({ detail: 'Channel is disabled' }),
+      })
+      fireEvent.click(row('Broken 2').getByRole('button', { name: 'Retry' }))
+      await act(async () => { await jest.advanceTimersByTimeAsync(0) })
+
+      expect(screen.getByText('Retry of "Broken 2" failed: Channel is disabled')).toBeInTheDocument()
+      expect(row('Broken 2').getByRole('button', { name: 'Retry' })).toBeEnabled()
     })
   })
 

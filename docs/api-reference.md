@@ -114,6 +114,7 @@ the app was restarted and the request is lost.
 | `GET` | `/api/v1/downloads` | Global download history across channels (filter + paginate). |
 | `GET` | `/api/v1/downloads/{id}` | One download record. |
 | `POST` | `/api/v1/downloads/{id}/retry` | Retry a failed download (resets its retry budget). |
+| `POST` | `/api/v1/downloads/retry-failed` | Retry all failed downloads in the background. |
 | `GET` | `/api/v1/downloads/active` | Snapshot of in-flight downloads with live progress. |
 | `GET` | `/api/v1/downloads/progress/stream` | Server-Sent Events stream of active-download snapshots. |
 | `GET` | `/api/v1/channels/{id}/downloads` | Per-channel download records (paginated). |
@@ -131,10 +132,25 @@ Only valid for `failed` downloads (else 400); 400 if the channel is disabled;
 immediately (with within-run retries), and returns
 `{ success, error_message, download }`.
 
+With the query parameter `background=true` the response is sent at once with
+`success: null`. The retry waits for a running scheduled job instead of
+returning 409, and then for other manual downloads.
+
+### `POST /api/v1/downloads/retry-failed`
+Query: `channel_id` (optional). → `{ queued }`. Retries the failed downloads of
+enabled channels in the background, newest first and one at a time. A video is
+skipped if its channel already holds as many newer videos as its limit, because
+the next cleanup would delete it again. A restart empties the queue.
+
+Progress of both kinds of background retry is in `retries` of
+`GET /downloads/active`: `{ pending, downloaded, failed, skipped }`, the ids still
+waiting or running and the outcomes since the first of them was queued. Nothing
+pending and all zero after a request: the app was restarted.
+
 ### `GET /api/v1/downloads/active`
 `{ active: [{ video_id, channel_id, channel_name, title, status, percent,
 downloaded_bytes, total_bytes, speed, eta_seconds, started_at }], count,
-manual_pending }`.
+manual_pending, retries }`.
 `status` is `starting` → `downloading` → `processing` (merge/embed).
 `manual_pending` lists the ids of channels with a waiting or running
 `background=true` download.
