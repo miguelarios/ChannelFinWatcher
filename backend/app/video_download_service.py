@@ -791,6 +791,9 @@ class VideoDownloadService:
         3. Original channel URL
         4. Non-flat extraction as last resort
 
+        A short answer (below min(limit, max(3, limit // 3))) is cross-checked
+        against the uploads playlist, and the longest list seen is returned.
+
         Args:
             channel_url: YouTube channel URL (fallback if channel_id not provided)
             limit: Maximum number of recent videos to return
@@ -847,8 +850,16 @@ class VideoDownloadService:
             }
         })
         
+        best_videos = []          # Longest list seen so far that was below the threshold
+        channel_answered = False  # That includes a list from the channel itself, not only its uploads playlist
+
         # Try each fallback in order
         for attempt_num, attempt in enumerate(fallback_attempts, 1):
+            # The channel URL lists the Videos tab again (slowly, when non-flat), so it
+            # is only worth trying if the channel hasn't given us a list yet
+            if channel_answered and attempt['url'] == channel_url:
+                break
+
             try:
                 # Configure yt-dlp options
                 opts = self.query_opts.copy()
@@ -918,9 +929,20 @@ class VideoDownloadService:
                     # Check if we got suspiciously few videos compared to what we requested
                     # If we asked for 10 videos but only got 1-2, try the next fallback method
                     # This handles cases where the uploads playlist (UC→UU) is broken/incomplete
-                    if len(videos) > 0 and len(videos) < max(3, limit // 3):
+                    # Capped at limit: a full answer to a limit of 1 or 2 is not suspicious
+                    if len(videos) > 0 and len(videos) < min(limit, max(3, limit // 3)):
                         logger.warning(f"Got only {len(videos)}/{limit} videos, trying next fallback method")
+                        # Keep it: the channel may really have only this many videos
+                        if len(videos) > len(best_videos):
+                            best_videos = videos
+                        if attempt['description'] != 'uploads playlist':
+                            channel_answered = True
                         continue  # Try next fallback method
+
+                    # Channels with several tabs (Videos/Shorts/Live) list the tabs here, not
+                    # videos: keep the short list instead of reporting an empty channel
+                    if not videos and best_videos:
+                        break
 
                     # Success! Return even if videos list is empty (valid channel with no videos)
                     if videos:
@@ -938,6 +960,8 @@ class VideoDownloadService:
                 
                 # Check for permanent errors that shouldn't be retried
                 if any(msg in error_msg.lower() for msg in ["private", "does not exist", "unavailable"]):
+                    if best_videos:
+                        break  # The channel already gave us videos, so it isn't gone
                     return False, [], f"Channel error: {error_msg}"
                 
                 # Continue to next fallback for other errors
@@ -947,6 +971,10 @@ class VideoDownloadService:
                 logger.warning(f"Attempt {attempt_num}: Unexpected error - {str(e)}")
                 continue
         
+        if best_videos:
+            logger.info(f"Discovery complete: Found {len(best_videos)} videos (fewer than the limit of {limit})")
+            return True, best_videos, None
+
         # All fallbacks failed
         logger.error("All extraction attempts failed")
         return False, [], "Could not extract videos using any method"
@@ -1296,6 +1324,9 @@ class VideoDownloadService:
                 history.completed_at = utc_now()
                 db.commit()
                 return False, 0, error
+
+            # Cleanup needs these: a missing upload date must not make them look old
+            channel.listed_video_ids = {video['id'] for video in videos}
 
             history.videos_found = len(videos)
             db.commit()
