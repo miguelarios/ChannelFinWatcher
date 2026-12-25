@@ -123,8 +123,9 @@ variables, not YAML — see [§7 Tech Stack](#7-tech-stack) and the
   extraction time. The configured `limit` bounds how many are kept.
 - **Duplicate Prevention**: `should_download_video()` decides per video using the
   **database + disk state** (not an `archive.txt`): already-completed videos with
-  a file on disk are skipped; missing files are re-downloaded; orphaned files on
-  disk are re-indexed into the database.
+  a file on disk are skipped; missing files are re-downloaded, unless the
+  channel already holds `limit` newer videos (cleanup would delete them again);
+  orphaned files on disk are re-indexed into the database.
 - **Quality Selection**: `quality_preset` maps to a yt-dlp format string
   (`QUALITY_FORMATS`) with graceful fallback to best-available; unknown presets
   fall back to `best`.

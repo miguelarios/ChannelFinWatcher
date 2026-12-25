@@ -97,7 +97,9 @@ class TestDownloadHistoryManagement:
         existing_download = Mock()
         existing_download.status = 'completed'
         existing_download.file_exists = False
+        existing_download.upload_date = None
         mock_db.query.return_value.filter.return_value.first.return_value = existing_download
+        mock_db.query.return_value.filter.return_value.count.return_value = 0  # Channel holds no other video
         
         should_download, returned_download = service.should_download_video(video_id, test_channel, mock_db)
         

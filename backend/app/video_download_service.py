@@ -293,6 +293,11 @@ class VideoDownloadService:
                 )
                 return False, download
             elif not download.file_exists:
+                if self._cleanup_could_delete(download, channel, db):
+                    logger.debug(f"Skipping video {video_id}: channel already holds {channel.limit} newer videos")
+                    return False, download
+                if download.status == 'completed' and self._relink_file_on_disk(download, channel, db):
+                    return False, download
                 return True, download   # Re-download missing file
         
         # No DB record - check disk
@@ -346,7 +351,55 @@ class VideoDownloadService:
                 return True, None
 
         return True, None  # Need to download
-    
+
+    def _cleanup_could_delete(self, download: Download, channel: Channel, db: Session) -> bool:
+        """
+        Whether cleanup_old_videos could delete this video again after a re-download.
+
+        YouTube's newest N and the N we keep can differ: when a creator hides a
+        video that we still have, YouTube lists one older video instead. Without
+        this check that video would be downloaded and deleted on every run.
+
+        Kept videos with the same or no upload date count as newer: the order of
+        equal dates is not defined, and this way a video that passes is certain
+        to stay. A video that was downloaded without yielding a date counts as
+        the oldest, as in cleanup. One that was never downloaded has no date yet
+        either, but can be brand new, so it is always allowed.
+        """
+        if not download.upload_date and download.status != 'completed':
+            return False
+
+        kept = db.query(Download).filter(
+            Download.channel_id == channel.id,
+            Download.id != download.id,
+            Download.status == 'completed',
+            Download.file_exists == True,  # noqa: E712 (SQLAlchemy expression)
+            Download.deleted_at.is_(None)
+        )
+        if download.upload_date:
+            kept = kept.filter(
+                (Download.upload_date >= download.upload_date) | Download.upload_date.is_(None)
+            )
+        return kept.count() >= channel.limit
+
+    def _relink_file_on_disk(self, download: Download, channel: Channel, db: Session) -> bool:
+        """
+        Mark a video as present again if its file is on disk after all.
+
+        For example after a reindex while the media volume was not mounted:
+        without this, every video of the channel would be downloaded again.
+        """
+        video_file_path = self._find_video_file_path(
+            download.video_id, os.path.join(self.media_path, channel_dir_name(channel))
+        )
+        if not video_file_path:
+            return False
+        download.file_exists = True
+        download.file_path = video_file_path
+        download.deleted_at = None
+        db.commit()
+        return True
+
     def check_video_on_disk(self, video_id: str, media_path: str) -> bool:
         """
         Check if video file exists on disk by looking for [video_id] in filename.
@@ -1044,7 +1097,7 @@ class VideoDownloadService:
                 Download.channel_id == channel.id
             ).first()
             
-            if existing_download and existing_download.status == 'completed':
+            if existing_download and existing_download.status == 'completed' and existing_download.file_exists:
                 logger.info(f"Video {video_id} already downloaded successfully")
                 return True, None
             
@@ -1113,6 +1166,7 @@ class VideoDownloadService:
                     # SUCCESS: Video file exists on disk
                     download.status = 'completed'
                     download.file_exists = True
+                    download.deleted_at = None  # Else cleanup would not count a re-downloaded video
                     download.file_path = video_file_path
                     download.file_size = os.path.getsize(video_file_path)
 
@@ -1352,6 +1406,15 @@ class VideoDownloadService:
             # Download only NEW videos (already filtered above)
             for idx, video_info in enumerate(new_videos, 1):
                 video_title_short = video_info['title'][:50] + '...' if len(video_info['title']) > 50 else video_info['title']
+
+                # Videos downloaded earlier in this run may have filled the channel
+                existing_download = db.query(Download).filter(
+                    Download.video_id == video_info['id'], Download.channel_id == channel.id
+                ).first()
+                if existing_download and self._cleanup_could_delete(existing_download, channel, db):
+                    skipped_count += 1
+                    logger.info(f"  ⏭️  Video {idx}/{len(new_videos)}: SKIPPED (beyond the channel limit) - {video_title_short}")
+                    continue
 
                 # Download the video (with within-run retry for transient errors)
                 logger.info(f"  ⬇️  Video {idx}/{len(new_videos)}: DOWNLOADING - {video_title_short}")
