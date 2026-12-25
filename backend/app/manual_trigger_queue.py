@@ -48,13 +48,14 @@ QUEUE_KEY = "manual_trigger_queue"
 TIMEOUT_MINUTES = 30
 
 
-def add_to_queue(db: Session, channel_id: int) -> int:
+def add_to_queue(db: Session, channel_id: int, unique: bool = False) -> int:
     """
     Add a manual trigger request to the queue.
 
     Args:
         db: Database session
         channel_id: Channel ID to queue for download
+        unique: Renew the channel's existing entry instead of adding a second one
 
     Returns:
         int: Queue position (1-based index)
@@ -84,7 +85,15 @@ def add_to_queue(db: Session, channel_id: int) -> int:
             "user": "manual",
             "timestamp": utc_now().isoformat()
         }
-        queue.append(new_entry)
+        position = next(
+            (i for i, entry in enumerate(queue, 1) if entry.get("channel_id") == channel_id), None
+        ) if unique else None
+        if position:
+            # Renewed, not skipped: an entry near its timeout would drop this request
+            queue[position - 1] = new_entry
+        else:
+            queue.append(new_entry)
+            position = len(queue)
 
         # Save back to database
         if queue_setting:
@@ -102,7 +111,6 @@ def add_to_queue(db: Session, channel_id: int) -> int:
 
         db.commit()
 
-        position = len(queue)
         logger.info(f"Added channel {channel_id} to manual trigger queue at position {position}")
         return position
 

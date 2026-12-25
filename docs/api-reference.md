@@ -97,6 +97,12 @@ running. → stats `{ found, missing, added, skipped, errors }`.
 Runs immediately when idle (**200**), or queues behind a running scheduled job
 (**202**, with queue `position`). 400 if the channel is disabled.
 
+By default the response is sent when the download is finished. With the query
+parameter `background=true` it is sent at once, with `status` `started` or
+`queued` (one manual download runs at a time). The result is then the first
+`download-history` record with an `id` above `last_history_id` whose `status` is
+not `running`. Requests still waiting are lost if the app restarts.
+
 ---
 
 ## Downloads

@@ -52,6 +52,17 @@ export interface Channel {
   backdrop_image_path?: string
 }
 
+// How often to ask for the result of background downloads, and when to stop
+// asking (a backend restart drops waiting downloads without a result)
+const DOWNLOAD_POLL_INTERVAL_MS = 3000
+const DOWNLOAD_POLL_LIMIT_MS = 2 * 60 * 60 * 1000
+
+interface PendingDownload {
+  name: string
+  lastHistoryId: number // the run's own history record has a higher id
+  giveUpAt: number
+}
+
 interface ChannelsListProps {
   channels: Channel[]
   selectedChannelId: number | null
@@ -106,6 +117,88 @@ export function ChannelsList({
   const [downloadingChannelId, setDownloadingChannelId] = useState<number | null>(null)
   const [downloadError, setDownloadError] = useState<string>('')
   const [downloadSuccess, setDownloadSuccess] = useState<string>('')
+  // Background downloads whose result is not known yet, by channel id
+  const [pendingDownloads, setPendingDownloads] = useState<Record<number, PendingDownload>>({})
+  const downloadMessageTimer = useRef<ReturnType<typeof setTimeout>>()
+
+  const showDownloadMessages = (successes: string[], errors: string[]) => {
+    setDownloadSuccess(successes.join('. '))
+    setDownloadError(errors.join('. '))
+
+    // Clear success/error messages after a delay
+    clearTimeout(downloadMessageTimer.current)
+    downloadMessageTimer.current = setTimeout(() => {
+      setDownloadSuccess('')
+      setDownloadError('')
+    }, 5000)
+  }
+
+  useEffect(() => () => clearTimeout(downloadMessageTimer.current), [])
+
+  // Report the result of background downloads. Channels are asked one after the
+  // other, so this never uses more than one connection.
+  useEffect(() => {
+    const ids = Object.keys(pendingDownloads).map(Number)
+    if (ids.length === 0) return
+
+    const controller = new AbortController()
+
+    const poll = async () => {
+      const finished: number[] = []
+      const successes: string[] = []
+      const errors: string[] = []
+
+      for (const id of ids) {
+        const { name, lastHistoryId, giveUpAt } = pendingDownloads[id]
+        try {
+          const response = await fetch(`/api/v1/channels/${id}/download-history?limit=1`, {
+            signal: controller.signal,
+          })
+          if (response.status === 404) {
+            finished.push(id) // channel was removed
+            continue
+          }
+          const run = response.ok ? (await response.json())[0] : undefined
+          if (run && run.id > lastHistoryId && run.status !== 'running') {
+            finished.push(id)
+            const count = run.videos_downloaded
+            if (run.status !== 'completed') {
+              errors.push(`Download failed for ${name}: ${run.error_message || 'Unknown error'}`)
+            } else if (count > 0) {
+              successes.push(`Successfully downloaded ${count} video${count === 1 ? '' : 's'} for ${name}`)
+            } else {
+              successes.push(`No new videos to download for ${name}`)
+            }
+            continue
+          }
+        } catch {
+          // Connection problem: the download goes on without us, ask again later
+        }
+        if (controller.signal.aborted) return
+        if (Date.now() > giveUpAt) {
+          finished.push(id)
+          errors.push(`No result yet for ${name}. Check the Dashboard for its status`)
+        }
+      }
+      if (controller.signal.aborted) return
+
+      if (successes.length || errors.length) showDownloadMessages(successes, errors)
+      if (finished.length) {
+        // Re-runs this effect for the remaining channels
+        setPendingDownloads((pending) =>
+          Object.fromEntries(Object.entries(pending).filter(([id]) => !finished.includes(Number(id))))
+        )
+      } else {
+        timer = setTimeout(poll, DOWNLOAD_POLL_INTERVAL_MS)
+      }
+    }
+
+    let timer = setTimeout(poll, DOWNLOAD_POLL_INTERVAL_MS)
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
+  }, [pendingDownloads])
 
   // === DELETE MODAL STATE ===
   // Controls the delete confirmation modal
@@ -414,16 +507,21 @@ export function ChannelsList({
 
   /**
    * Triggers video download for a channel
+   *
+   * The backend downloads in the background and answers at once. Waiting for
+   * the result here would hold one of the browser's six connections for
+   * minutes, and six such clicks would block every other request of the UI.
    */
   const downloadChannelVideos = async (channelId: number, e: React.MouseEvent) => {
     e.stopPropagation()
-    
+
+    const name = channels.find((channel) => channel.id === channelId)?.name ?? 'channel'
     setDownloadingChannelId(channelId)
     setDownloadError('')
     setDownloadSuccess('')
-    
+
     try {
-      const response = await fetch(`/api/v1/channels/${channelId}/download`, {
+      const response = await fetch(`/api/v1/channels/${channelId}/download?background=true`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -432,32 +530,26 @@ export function ChannelsList({
 
       if (response.ok) {
         const result = await response.json()
-        
-        if (result.success) {
-          const count = result.videos_downloaded
-          if (count > 0) {
-            setDownloadSuccess(`Successfully downloaded ${count} video${count === 1 ? '' : 's'}`)
-          } else {
-            setDownloadSuccess('No new videos to download')
-          }
-        } else {
-          setDownloadError(result.error_message || 'Download failed')
-        }
+
+        showDownloadMessages([`Download ${result.status === 'queued' ? 'queued' : 'started'} for ${name}`], [])
+        setPendingDownloads((pending) => ({
+          ...pending,
+          [channelId]: {
+            name,
+            // After a repeated click the first request's marker is still the right one
+            lastHistoryId: pending[channelId]?.lastHistoryId ?? result.last_history_id ?? 0,
+            giveUpAt: Date.now() + DOWNLOAD_POLL_LIMIT_MS,
+          },
+        }))
       } else {
         const errorData = await response.json().catch(() => ({}))
-        setDownloadError(`Failed to start download: ${errorData.detail || 'Unknown error'}`)
+        showDownloadMessages([], [`Failed to start download: ${errorData.detail || 'Unknown error'}`])
       }
     } catch (error) {
       console.error('Download error:', error)
-      setDownloadError('Network error while starting download')
+      showDownloadMessages([], ['Network error while starting download'])
     } finally {
       setDownloadingChannelId(null)
-      
-      // Clear success/error messages after a delay
-      setTimeout(() => {
-        setDownloadSuccess('')
-        setDownloadError('')
-      }, 5000)
     }
   }
 
@@ -831,7 +923,7 @@ export function ChannelsList({
                             disabled={downloadingChannelId === channel.id || !channel.enabled}
                             className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed flex items-center"
                           >
-                            <DownloadIcon className={`h-4 w-4 mr-2 ${downloadingChannelId === channel.id ? 'animate-pulse' : ''}`} />
+                            <DownloadIcon className={`h-4 w-4 mr-2 ${downloadingChannelId === channel.id || pendingDownloads[channel.id] ? 'animate-pulse' : ''}`} />
                             Download recent videos
                           </button>
 
