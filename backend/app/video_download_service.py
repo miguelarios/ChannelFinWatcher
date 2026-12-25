@@ -128,7 +128,22 @@ class VideoDownloadService:
                 'upload_date:(?s)(?P<meta_DATE_RELEASED>.+)',
                 'uploader:%(meta_ARTIST)s'
             ],
-            'concurrent_fragments': 4,
+            # Option names of the Python API, which differ from the CLI flags
+            # (yt-dlp silently ignores unknown names). Only fragmented (HLS/DASH)
+            # formats download in parallel; single-file HTTPS formats don't.
+            'concurrent_fragment_downloads': 4,
+            # The API retries nothing by default (the CLI retries 10 times), and
+            # by default skips a fragment it can't get. Without these, one failed
+            # fragment leaves a hole in a video we then mark as completed.
+            'retries': 10,
+            'fragment_retries': 10,
+            'skip_unavailable_fragments': False,
+            # 0.5s, 1s, 2s, 4s, then 5s: rides out ~37s of trouble, while the cap
+            # keeps a permanently broken video from holding up the run.
+            'retry_sleep_functions': {
+                'http': self._download_retry_delay,
+                'fragment': self._download_retry_delay,
+            },
             'ignoreerrors': True,  # Continue on individual video errors
             # Level-aware logging: verbose only in DEBUG mode, quiet in INFO mode
             'quiet': not is_debug,           # Suppress output unless DEBUG
@@ -189,6 +204,26 @@ class VideoDownloadService:
             logger.info(f"[VideoDownloadService] Using cookies file for video discovery: {self.cookie_file}")
         else:
             logger.warning(f"[VideoDownloadService] Cookies file not found for video discovery at {self.cookie_file}")
+
+    @staticmethod
+    def _download_retry_delay(n: int) -> float:
+        """Seconds yt-dlp waits before retry number n (0-based) of one request."""
+        return min(0.5 * 2 ** n, 5)
+
+    def _discard_fragment_resume_state(self, video_id: str) -> None:
+        """
+        Make yt-dlp rebuild a half-finished fragmented download of this video.
+
+        With parallel fragments, yt-dlp's worker threads advance the fragment
+        index while it is being saved to the .ytdl file. The saved index can be
+        too high, and resuming from it silently skips fragments. The partial
+        file goes first: yt-dlp would append to one that has no .ytdl file.
+        Complete out-of-order fragments (.part-FragN) and single-file partials
+        (no .ytdl) resume correctly, so they stay.
+        """
+        for ytdl_file in Path(self.temp_path).rglob(f"*[[]{video_id}]*.ytdl"):
+            ytdl_file.with_suffix('.part').unlink(missing_ok=True)
+            ytdl_file.unlink(missing_ok=True)
 
     def _filter_shorts(self, info, *, incomplete):
         """
@@ -1094,7 +1129,8 @@ class VideoDownloadService:
                 logger.debug(f"Using cookie file for download: {cookie_in_opts}")
 
             logger.info(f"Starting download: {video_title} ({video_id})")
-            
+            self._discard_fragment_resume_state(video_id)
+
             with yt_dlp.YoutubeDL(opts) as ydl:
                 # Download the video
                 ydl.download([video_url])
