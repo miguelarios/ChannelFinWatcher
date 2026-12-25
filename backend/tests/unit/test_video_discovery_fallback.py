@@ -132,23 +132,26 @@ def test_short_list_without_channel_id_skips_the_non_flat_repeat(discover):
     assert calls == [(CHANNEL_URL, True)]
 
 
-def test_channel_tabs_are_not_an_empty_channel(discover):
-    """Both listings failed: tabs only show that the channel exists, so report the failure."""
-    answers = {VIDEOS_TAB: FAILED, UPLOADS: FAILED, CHANNEL_URL: TABS}
-    (success, videos, error), calls = discover(answers, 10)
-
-    assert (success, videos) == (False, [])
-    assert "Could not extract videos" in error
-    # The non-flat repeat would fetch every video of every tab to get the same tabs
-    assert calls == [(VIDEOS_TAB, True), (UPLOADS, True), (CHANNEL_URL, True)]
-
-
-def test_channel_with_only_shorts_and_streams_still_succeeds_with_no_videos(discover):
-    """No Videos tab, and the Shorts filter emptied the uploads playlist: really no videos."""
-    answers = {VIDEOS_TAB: FAILED, UPLOADS: [], CHANNEL_URL: TABS}
-    (success, videos, error), _ = discover(answers, 10)
+@pytest.mark.parametrize("answers,channel_id", [
+    ({VIDEOS_TAB: FAILED, UPLOADS: [], CHANNEL_URL: TABS}, CHANNEL_ID),      # only Shorts and streams
+    ({VIDEOS_TAB: FAILED, UPLOADS: FAILED, CHANNEL_URL: TABS}, CHANNEL_ID),
+    ({CHANNEL_URL: TABS}, None),
+])
+def test_tabs_without_any_list_are_still_an_empty_success(discover, answers, channel_id):
+    (success, videos, error), calls = discover(answers, 10, channel_id)
 
     assert (success, videos, error) == (True, [], None)
+    assert len(calls) == len(answers)
+
+
+@pytest.mark.parametrize("channel_url_answer,expected", [(listing(50), 10), (TABS, 2), (listing(1), 2)],
+                         ids=["full", "tabs", "shorter"])
+def test_channel_url_is_tried_when_the_videos_tab_gave_no_list(discover, channel_url_answer, expected):
+    answers = {VIDEOS_TAB: FAILED, UPLOADS: listing(2, "upl"), CHANNEL_URL: channel_url_answer}
+    (success, videos, _), calls = discover(answers, 10)
+
+    assert (success, len(videos)) == (True, expected)
+    assert calls == [(VIDEOS_TAB, True), (UPLOADS, True), (CHANNEL_URL, True)]
 
 
 def test_permanent_error_without_videos_still_fails_at_once(discover):

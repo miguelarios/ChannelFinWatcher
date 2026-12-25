@@ -496,6 +496,12 @@ async def cleanup_old_videos(channel: Channel, db: Session) -> int:
             Download.upload_date.asc()               # Then oldest to newest by actual date
         ).all()
 
+        # A video without upload_date is not old if YouTube just listed it as recent: move those
+        # to the end (stable sort). Deleting them would lose the newest videos for good, because
+        # a completed download is not fetched again.
+        listed_ids = getattr(channel, "listed_video_ids", set())
+        downloads.sort(key=lambda d: d.upload_date is None and d.video_id in listed_ids)
+
         current_count = len(downloads)
 
         # If we're at or under the limit, no cleanup needed

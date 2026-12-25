@@ -850,17 +850,14 @@ class VideoDownloadService:
             }
         })
         
-        best_videos = []        # Longest list seen so far that was below the threshold
-        empty_listing = False   # A listing answered, but with nothing left after filtering
-        tabs_url = None         # URL that listed channel tabs instead of videos
+        best_videos = []          # Longest list seen so far that was below the threshold
+        channel_answered = False  # That includes a list from the channel itself, not only its uploads playlist
 
         # Try each fallback in order
         for attempt_num, attempt in enumerate(fallback_attempts, 1):
-            # The channel URL lists the same videos again (slowly, when non-flat),
-            # so it can't improve on a list we already hold. Likewise a URL that
-            # returned tabs returns the same tabs when non-flat, after fetching
-            # every video in them.
-            if attempt['url'] == channel_url and (best_videos or tabs_url == channel_url):
+            # The channel URL lists the Videos tab again (slowly, when non-flat), so it
+            # is only worth trying if the channel hasn't given us a list yet
+            if channel_answered and attempt['url'] == channel_url:
                 break
 
             try:
@@ -887,7 +884,6 @@ class VideoDownloadService:
 
                     if not entries:
                         logger.warning(f"No entries returned, trying next fallback")
-                        empty_listing = True
                         continue
 
                     # Process entries using flexible ID extraction
@@ -939,20 +935,14 @@ class VideoDownloadService:
                         # Keep it: the channel may really have only this many videos
                         if len(videos) > len(best_videos):
                             best_videos = videos
+                        if attempt['description'] != 'uploads playlist':
+                            channel_answered = True
                         continue  # Try next fallback method
 
+                    # Channels with several tabs (Videos/Shorts/Live) list the tabs here, not
+                    # videos: keep the short list instead of reporting an empty channel
                     if not videos and best_videos:
-                        continue  # Never swap a list we hold for an empty one
-
-                    # Channels with several tabs (Videos/Shorts/Live) list the tabs themselves
-                    # here. That says nothing about the videos, so it only counts as "no videos"
-                    # if a real listing already came back empty (e.g. a Shorts-only channel).
-                    if not videos and not empty_listing and skipped_count and not any(
-                        entry and self._extract_video_id(entry) for entry in entries[:limit]
-                    ):
-                        logger.warning("Got channel tabs instead of videos, trying next fallback method")
-                        tabs_url = attempt['url']
-                        continue
+                        break
 
                     # Success! Return even if videos list is empty (valid channel with no videos)
                     if videos:
@@ -969,8 +959,9 @@ class VideoDownloadService:
                 logger.warning(f"Attempt {attempt_num}: yt-dlp error - {error_msg}")
                 
                 # Check for permanent errors that shouldn't be retried
-                # (not permanent for the channel if it already gave us videos)
-                if not best_videos and any(msg in error_msg.lower() for msg in ["private", "does not exist", "unavailable"]):
+                if any(msg in error_msg.lower() for msg in ["private", "does not exist", "unavailable"]):
+                    if best_videos:
+                        break  # The channel already gave us videos, so it isn't gone
                     return False, [], f"Channel error: {error_msg}"
                 
                 # Continue to next fallback for other errors
@@ -1333,6 +1324,9 @@ class VideoDownloadService:
                 history.completed_at = utc_now()
                 db.commit()
                 return False, 0, error
+
+            # Cleanup needs these: a missing upload date must not make them look old
+            channel.listed_video_ids = {video['id'] for video in videos}
 
             history.videos_found = len(videos)
             db.commit()
