@@ -28,6 +28,7 @@ class HLSServer(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(('127.0.0.1', 0), Handler)
         self.failures = Counter()
+        self.parallel_status = None  # Answer to any request beyond the first at once
         self.requests = Counter()
         self.active = self.peak = 0
         self.cond = threading.Condition()
@@ -53,11 +54,22 @@ class Handler(BaseHTTPRequestHandler):
             srv.requests[index] += 1
             fail = srv.requests[index] <= srv.failures[index]
             srv.active += 1
+            blocked = srv.parallel_status is not None and srv.active > 1
             srv.peak = max(srv.peak, srv.active)
             srv.cond.notify_all()
             # Hold the request until parallel ones had a chance to arrive
-            srv.cond.wait_for(lambda: srv.peak >= 4, timeout=0.2)
-            srv.active -= 1
+            if not blocked:
+                srv.cond.wait_for(lambda: srv.peak >= 4 and srv.parallel_status is None,
+                                  timeout=0.2 if srv.parallel_status is None else 0.05)
+                srv.active -= 1
+        if blocked:
+            if srv.parallel_status:
+                self.reply(srv.parallel_status)
+            else:
+                self.close_connection = True  # Drop it without an answer
+            with srv.cond:
+                srv.active -= 1
+            return
         self.reply(503) if fail else self.reply(200, FRAGMENTS[index])
 
 
@@ -87,7 +99,7 @@ def service(server, tmp_path):
 
         def _real_extract(self, url):
             return {
-                **VIDEO, 'channel': 'Test', 'channel_id': 'UC12345678901234567890',
+                **VIDEO, 'id': self._match_id(url), 'channel': 'Test', 'channel_id': 'UC12345678901234567890',
                 'upload_date': '20260102', 'timestamp': 1767355200, 'duration': 12,
                 'formats': [{'format_id': '95', 'ext': 'mp4', 'protocol': 'm3u8_native',
                              'url': f'{server.base_url}/v.m3u8', 'vcodec': 'avc1', 'acodec': 'mp4a'}],
@@ -127,6 +139,28 @@ def test_fragment_that_fails_once_is_retried(service, server, channel, db_sessio
     assert saved_bytes(db_session) == b''.join(FRAGMENTS)
 
 
+@pytest.mark.parametrize('status', [403, 429, 0], ids=['403', '429', 'connection dropped'])
+def test_server_that_blocks_parallel_requests(service, server, channel, db_session, status):
+    """Every video still completes in the same run, and only two pay for the discovery."""
+    server.parallel_status = status
+    peaks = []
+    for n in range(4):
+        video = {**VIDEO, 'id': f'video-{n}_abc'}
+        server.peak = 0
+        assert service.download_video_with_retry(video, channel, db_session) == (True, None)
+        peaks.append(server.peak)
+        download = db_session.query(Download).filter_by(video_id=video['id']).one()
+        assert download.retry_count == 0
+        assert Path(download.file_path).read_bytes() == b''.join(FRAGMENTS)
+    assert min(peaks[:2]) > 1 and peaks[2:] == [1, 1]
+
+
+def test_failures_without_fragments_do_not_turn_parallel_off(service, channel, db_session):
+    with patch.object(yt_dlp.YoutubeDL, 'download'):  # Fails before any fragment
+        assert not service.download_video_with_retry(VIDEO, channel, db_session)[0]
+    assert service._parallel_failures == 0 and not service._parallel_failed_videos
+
+
 def test_missing_fragment_is_a_failed_download(service, server, channel, db_session):
     """It must not end as 'completed': completed videos are never fetched again."""
     server.failures[5] = 10 ** 6
@@ -138,8 +172,8 @@ def test_missing_fragment_is_a_failed_download(service, server, channel, db_sess
     # The cause, not yt-dlp's follow-up errors (which contain the video title)
     assert download.error_message == error
     assert 'HTTP Error 503' in error and 'Frag' not in error
-    # First try + 5 retries, in each of the within-run attempts
-    assert server.requests[5] == 6 * (1 + service.WITHIN_RUN_RETRIES)
+    # First try + 5 retries, in the parallel and each of the within-run attempts
+    assert server.requests[5] == 6 * (1 + 1 + service.WITHIN_RUN_RETRIES)
     # Finished fragments don't pile up in the temp folder
     assert not [p for p in Path(service.temp_path).rglob('*') if p.is_file() and 'mp4' in p.name]
 
