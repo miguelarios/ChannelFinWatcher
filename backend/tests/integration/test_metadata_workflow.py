@@ -85,7 +85,7 @@ class TestMetadataWorkflowIntegration:
         """Test that creating a channel triggers metadata processing."""
         with patch('app.youtube_service.youtube_service.extract_channel_info') as mock_extract, \
                 patch('app.metadata_service.metadata_service.process_channel_metadata') as mock_process, \
-                patch('app.api.video_download_service.process_channel_downloads') as mock_downloads:
+                patch('app.background_downloads.start') as mock_downloads:
 
             # Mock YouTube service response
             mock_extract.return_value = (True, {
@@ -102,9 +102,6 @@ class TestMetadataWorkflowIntegration:
                 return (True, [])
             mock_process.side_effect = fake_process
 
-            # Prevent real yt-dlp network calls for initial downloads
-            mock_downloads.return_value = (True, 0, None)
-
             # Create channel via API
             response = test_client.post("/api/v1/channels", json=sample_channel_data)
 
@@ -120,6 +117,10 @@ class TestMetadataWorkflowIntegration:
             mock_process.assert_called_once()
             call_args = mock_process.call_args[0]
             assert call_args[1].id == channel_data['id']  # Channel instance
+
+            # Verify the initial download was handed to the background worker
+            mock_downloads.assert_called_once()
+            assert mock_downloads.call_args[0][1] == channel_data['id']
     
     def test_refresh_metadata_endpoint(self, test_client, test_db_session, sample_channel_data):
         """Test metadata refresh endpoint functionality."""
