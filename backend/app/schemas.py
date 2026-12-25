@@ -182,9 +182,10 @@ class DownloadTriggerResponse(BaseModel):
     """
     Schema for download trigger responses.
 
-    Supports two response modes:
+    Supports three response modes:
     - 200 OK: Download completed immediately (success=True/False, videos_downloaded set)
     - 202 Accepted: Download queued due to scheduler running (status='queued', position set)
+    - background=true: Download runs after the response (status='started' or 'queued')
 
     BE-007: Coordinate Manual Trigger with Scheduler Lock
     """
@@ -194,9 +195,13 @@ class DownloadTriggerResponse(BaseModel):
     download_history_id: Optional[int] = Field(None, description="ID of the download history record")
 
     # Queue-related fields (BE-007)
-    status: Optional[str] = Field(None, description="Status: 'completed' or 'queued'")
+    status: Optional[str] = Field(None, description="Status: 'completed', 'queued' or 'started'")
     message: Optional[str] = Field(None, description="Human-readable status message")
     position: Optional[int] = Field(None, description="Queue position (1-based, for queued requests)")
+    last_history_id: Optional[int] = Field(
+        None,
+        description="With background=true: newest history record before this run (the run's own record has a higher id)"
+    )
 
 
 # Health check and system schemas

@@ -135,6 +135,8 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
     2. Extracts channel metadata using yt-dlp (without downloading videos)
     3. Checks for duplicate channels using YouTube's channel_id
     4. Stores the channel in the database for future monitoring
+    5. Starts downloading the recent videos in the background: the response does
+       not wait for them (see manual_pending in GET /downloads/active)
     
     Args:
         channel: Channel creation data including URL and monitoring settings
@@ -156,6 +158,8 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
             "quality_preset": "best"
         }
     """
+    from app import background_downloads
+
     # Validate custom schedule before doing any expensive work
     channel.schedule_override = _normalize_schedule_override(channel.schedule_override)
 
@@ -197,8 +201,17 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
         channel_quality = get_default_quality_preset(db)
         logger.info(f"Applied default quality preset '{channel_quality}' to new channel: {channel_info['name']}")
 
+    # SQLite would reuse the id of the newest channel once that is deleted. Its
+    # download may still be running then, and this channel would be mistaken for
+    # it. So skip every id that has a download history.
+    last_id = max(
+        db.query(func.max(Channel.id)).scalar() or 0,
+        db.query(func.max(DownloadHistory.channel_id)).scalar() or 0,
+    )
+
     # Create new channel record with extracted YouTube metadata
     db_channel = Channel(
+        id=last_id + 1,
         url=normalized_url,                              # Normalized URL for consistency
         channel_id=channel_info['channel_id'],           # YouTube's unique channel identifier
         name=channel_info['name'],                       # Channel name extracted from YouTube
@@ -236,29 +249,13 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
         logger.warning(f"Metadata processing failed for channel {db_channel.id}: {metadata_errors}")
         # Channel was created successfully, metadata processing is supplementary
         # Don't fail the API call, but log the warnings
-    else:
+    elif db_channel.enabled:
         # === VIDEO DOWNLOADS (Story 005) ===
-        # After successful metadata extraction, automatically start downloading recent videos
-        logger.info(f"🚀 API: Triggering initial video downloads for new channel: {db_channel.name}")
-        logger.info(f"📝 API: Channel details - ID: {db_channel.id}, URL: {db_channel.url}, channel_id: {db_channel.channel_id}, limit: {db_channel.limit}")
-        try:
-            logger.info(f"🔄 API: Calling video_download_service.process_channel_downloads()...")
-            # Worker thread: initial downloads can take minutes of blocking yt-dlp work
-            download_success, videos_downloaded, download_error = await asyncio.to_thread(
-                video_download_service.process_channel_downloads, db_channel, db
-            )
-            logger.info(f"✅ API: process_channel_downloads() returned - success: {download_success}, count: {videos_downloaded}, error: {download_error}")
-            if download_success:
-                logger.info(f"✅ API: Initial download completed for {db_channel.name}: {videos_downloaded} videos downloaded")
-            else:
-                logger.warning(f"⚠️  API: Initial download failed for {db_channel.name}: {download_error}")
-                # Don't fail channel creation if initial downloads fail
-        except Exception as e:
-            logger.error(f"❌ API: Unexpected error during initial downloads for {db_channel.name}: {e}")
-            import traceback
-            logger.error(f"Stack trace: {traceback.format_exc()}")
-            # Don't fail channel creation if downloads encounter errors
-    
+        # Only registered here, the background worker downloads the videos: that
+        # takes minutes, and the web UI's proxy gives up on a request after two
+        logger.info(f"Starting initial video downloads in the background for new channel: {db_channel.name}")
+        background_downloads.start(db, db_channel.id, scheduler_running=False)
+
     # Sync to YAML configuration
     try:
         channel_dict = {
@@ -1053,7 +1050,11 @@ async def get_recent_logs(
 # === DOWNLOAD ENDPOINTS (User Story 5) ===
 
 @router.post("/channels/{channel_id}/download", response_model=DownloadTriggerResponse)
-async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db)):
+async def trigger_channel_download(
+    channel_id: int,
+    background: bool = Query(False, description="Return at once and download in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually trigger download process for a specific channel.
 
@@ -1065,8 +1066,14 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     - If scheduler is running: Returns 202 Accepted and queues the request
     - If scheduler is idle: Returns 200 OK and executes immediately
 
+    With background=true the response is sent before the download runs. Status
+    is then "started" or "queued", and the result is the first record in
+    GET /channels/{id}/download-history with an id above last_history_id, once
+    the channel has left manual_pending in GET /downloads/active.
+
     Args:
         channel_id: Database ID of the channel to download from
+        background: Do not wait for the download to finish
         db: Database session dependency
 
     Returns:
@@ -1101,6 +1108,7 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     """
     from fastapi import Response
     from app.manual_trigger_queue import add_to_queue
+    from app import background_downloads
 
     # Find the channel
     channel = db.query(Channel).filter(Channel.id == channel_id).first()
@@ -1118,7 +1126,12 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
         ApplicationSettings.key == "scheduled_downloads_running"
     ).first()
 
-    if scheduler_running_flag and scheduler_running_flag.value == "true":
+    scheduler_running = bool(scheduler_running_flag and scheduler_running_flag.value == "true")
+
+    if background:
+        return background_downloads.start(db, channel_id, scheduler_running)
+
+    if scheduler_running:
         # Scheduler is running - queue this manual request
         logger.info(
             f"Scheduler is running, queueing manual download for channel {channel_id}"
@@ -1363,12 +1376,21 @@ async def get_active_downloads():
 
     Example:
         GET /api/v1/downloads/active
-        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1}
+        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1,
+                   "manual_pending": [3, 7]}
+
+    manual_pending lists the channels whose background download is waiting or
+    running, so a client notices when a restart dropped its request.
     """
     from app.progress_store import download_progress_store
+    from app import background_downloads
 
     active = download_progress_store.snapshot()
-    return {"active": active, "count": len(active)}
+    return {
+        "active": active,
+        "count": len(active),
+        "manual_pending": background_downloads.pending_channel_ids(),
+    }
 
 
 async def _progress_event_stream(request: Request):

@@ -10,6 +10,7 @@ import {
   AlertCircle,
   RefreshCw
 } from 'lucide-react'
+import { changeCount, recallView, rememberView } from '@/lib/viewCache'
 
 /**
  * Interface for scheduler status from API (Story 007 - FE-002).
@@ -28,6 +29,9 @@ interface SchedulerStatus {
  * Props for the SchedulerStatusWidget component.
  */
 interface SchedulerStatusWidgetProps {
+  // Whether any channel is enabled: without one the scheduler has nothing to do.
+  // Passed in because the views around this widget load the channels anyway.
+  hasChannels: boolean
   onNavigateToSettings?: () => void
 }
 
@@ -53,14 +57,13 @@ interface SchedulerStatusWidgetProps {
  * - Updates countdown timer every second
  * - Graceful error handling with retry button
  */
-export function SchedulerStatusWidget({ onNavigateToSettings }: SchedulerStatusWidgetProps) {
-  const [status, setStatus] = useState<SchedulerStatus | null>(null)
-  const [loading, setLoading] = useState<boolean>(true)
+export function SchedulerStatusWidget({ hasChannels, onNavigateToSettings }: SchedulerStatusWidgetProps) {
+  const [status, setStatus] = useState<SchedulerStatus | null>(() => recallView('scheduler'))
+  const [loading, setLoading] = useState<boolean>(!status)
   const [error, setError] = useState<string>('')
   const [timeUntilNext, setTimeUntilNext] = useState<string>('')
   const [lastRunRelative, setLastRunRelative] = useState<string>('')
   const [isExpanded, setIsExpanded] = useState<boolean>(true)
-  const [hasChannels, setHasChannels] = useState<boolean>(true)
 
   /**
    * Fetch scheduler status from API.
@@ -68,6 +71,7 @@ export function SchedulerStatusWidget({ onNavigateToSettings }: SchedulerStatusW
   const fetchStatus = async () => {
     try {
       setError('')
+      const changesBefore = changeCount()
       const response = await fetch('/api/v1/scheduler/status')
 
       if (!response.ok) {
@@ -77,29 +81,12 @@ export function SchedulerStatusWidget({ onNavigateToSettings }: SchedulerStatusW
 
       const data: SchedulerStatus = await response.json()
       setStatus(data)
+      if (changesBefore === changeCount()) rememberView('scheduler', data)
     } catch (err) {
       console.error('Error fetching scheduler status:', err)
       setError(err instanceof Error ? err.message : 'Failed to load scheduler status')
     } finally {
       setLoading(false)
-    }
-  }
-
-  /**
-   * Check if channels exist to determine if scheduler is truly active.
-   */
-  const checkChannelsExist = async () => {
-    try {
-      const response = await fetch('/api/v1/channels')
-      if (response.ok) {
-        const data = await response.json()
-        // Scheduler requires at least one ENABLED channel
-        setHasChannels(data.total > 0 && data.enabled > 0)
-      }
-    } catch (err) {
-      console.error('Error checking channels:', err)
-      // Assume channels exist if check fails to avoid blocking UI
-      setHasChannels(true)
     }
   }
 
@@ -219,16 +206,12 @@ export function SchedulerStatusWidget({ onNavigateToSettings }: SchedulerStatusW
   }, [status])
 
   /**
-   * Auto-refresh status and channel count every 30 seconds.
+   * Auto-refresh status every 30 seconds.
    */
   useEffect(() => {
-    const fetchAll = async () => {
-      await Promise.all([fetchStatus(), checkChannelsExist()])
-    }
+    fetchStatus()
 
-    fetchAll()
-
-    const interval = setInterval(fetchAll, 30000)
+    const interval = setInterval(fetchStatus, 30000)
     return () => clearInterval(interval)
   }, [])
 
