@@ -73,6 +73,10 @@ class VideoDownloadService:
     WITHIN_RUN_RETRIES = 2
     RETRY_BACKOFF_SECONDS = 10
     MAX_AUTO_RETRIES = 5
+    # Stop downloading fragments in parallel, until the next restart, after this
+    # many videos failed that way. Caps what it can cost in total if YouTube
+    # ever starts to block parallel requests.
+    MAX_PARALLEL_FAILURES = 2
 
     def __init__(self):
         """
@@ -82,6 +86,9 @@ class VideoDownloadService:
         optimized for Jellyfin directory structure and reliable downloads.
         """
         settings = get_settings()
+
+        self._parallel_failures = 0
+        self._parallel_failed_videos = set()  # Waiting for their one-at-a-time retry
 
         # Base paths for media organization
         self.media_path = settings.media_dir
@@ -128,7 +135,22 @@ class VideoDownloadService:
                 'upload_date:(?s)(?P<meta_DATE_RELEASED>.+)',
                 'uploader:%(meta_ARTIST)s'
             ],
-            'concurrent_fragments': 4,
+            # Option names of the Python API, which differ from the CLI flags
+            # (yt-dlp silently ignores unknown names). Only fragmented (HLS/DASH)
+            # formats download in parallel; single-file HTTPS formats don't.
+            'concurrent_fragment_downloads': 4,
+            # The API retries nothing by default (the CLI retries 10 times), and
+            # by default skips a fragment it can't get. Without these, one failed
+            # fragment leaves a hole in a video we then mark as completed.
+            'retries': 5,
+            'fragment_retries': 5,
+            'skip_unavailable_fragments': False,
+            # 0.5s, 1s, then 2s: short on purpose, because every broken video
+            # holds up the run. download_video_with_retry handles longer trouble.
+            'retry_sleep_functions': {
+                'http': self._download_retry_delay,
+                'fragment': self._download_retry_delay,
+            },
             'ignoreerrors': True,  # Continue on individual video errors
             # Level-aware logging: verbose only in DEBUG mode, quiet in INFO mode
             'quiet': not is_debug,           # Suppress output unless DEBUG
@@ -189,6 +211,34 @@ class VideoDownloadService:
             logger.info(f"[VideoDownloadService] Using cookies file for video discovery: {self.cookie_file}")
         else:
             logger.warning(f"[VideoDownloadService] Cookies file not found for video discovery at {self.cookie_file}")
+
+    @staticmethod
+    def _download_retry_delay(n: int) -> float:
+        """Seconds yt-dlp waits before retry number n (0-based) of one request."""
+        return min(0.5 * 2 ** n, 2)
+
+    def _discard_fragment_resume_state(self, video_id: str, include_finished: bool = False) -> None:
+        """
+        Make yt-dlp rebuild a half-finished fragmented download of this video.
+
+        With parallel fragments, yt-dlp's worker threads advance the fragment
+        index while it is being saved to the .ytdl file. The saved index can be
+        too high, and resuming from it silently skips fragments. The partial
+        file goes first: yt-dlp would append to one that has no .ytdl file.
+        Single-file partials (no .ytdl) always resume correctly, so they stay.
+        Complete out-of-order fragments (.part-FragN) do too, but they are only
+        worth their disk space while another attempt follows in this run.
+
+        Args:
+            video_id: YouTube video ID
+            include_finished: Also delete the complete fragments
+        """
+        if include_finished:
+            for fragment in Path(self.temp_path).rglob(f"*[[]{video_id}]*.part-Frag*"):
+                fragment.unlink(missing_ok=True)
+        for ytdl_file in Path(self.temp_path).rglob(f"*[[]{video_id}]*.ytdl"):
+            ytdl_file.with_suffix('.part').unlink(missing_ok=True)
+            ytdl_file.unlink(missing_ok=True)
 
     def _filter_shorts(self, info, *, incomplete):
         """
@@ -975,6 +1025,7 @@ class VideoDownloadService:
         Download a single video, retrying transient failures within the run.
 
         Wraps download_video with the per-video retry policy:
+        - If parallel fragments failed: once more right away, one at a time
         - Up to WITHIN_RUN_RETRIES extra attempts for retryable errors
           (network/timeout/rate-limit), with a short backoff between attempts
         - On success: resets the record's retry_count so future failures
@@ -998,6 +1049,14 @@ class VideoDownloadService:
         for attempt in range(1, attempts + 1):
             success, error = self.download_video(video_info, channel, db)
 
+            if video_id in self._parallel_failed_videos:
+                # Parallel requests may be the cause, whatever the error says, so
+                # this doesn't count as an attempt. It can only happen once per
+                # video: after a failure, download_video never goes parallel.
+                self._parallel_failed_videos.discard(video_id)
+                logger.warning(f"Retrying video {video_id} one fragment at a time: {error}")
+                success, error = self.download_video(video_info, channel, db)
+
             if success or not is_retryable_error(error):
                 break
 
@@ -1007,6 +1066,14 @@ class VideoDownloadService:
                     f"(attempt {attempt}/{attempts}), retrying in {self.RETRY_BACKOFF_SECONDS}s: {error}"
                 )
                 time.sleep(self.RETRY_BACKOFF_SECONDS)
+
+        if not success:
+            # Out of attempts for this run: a video that never succeeds must not
+            # leave up to its full size in the temp folder
+            try:
+                self._discard_fragment_resume_state(video_id, include_finished=True)
+            except OSError as e:
+                logger.warning(f"Could not clean up temp fragments of video {video_id}: {e}")
 
         # Update the retry budget on the download record
         download = db.query(Download).filter(
@@ -1036,7 +1103,9 @@ class VideoDownloadService:
         """
         video_id = video_info['id']
         video_title = video_info['title']
-        
+        parallel = False
+        fragment_progress = []
+
         try:
             # Check if download record already exists
             existing_download = db.query(Download).filter(
@@ -1048,6 +1117,13 @@ class VideoDownloadService:
                 logger.info(f"Video {video_id} already downloaded successfully")
                 return True, None
             
+            # After a failure, fetch fragments one at a time: if parallel requests
+            # caused it (rate limiting), the retry must not repeat the mistake
+            parallel = (
+                self._parallel_failures < self.MAX_PARALLEL_FAILURES
+                and not (existing_download and existing_download.status == 'failed')
+            )
+
             # Create or update download record
             if existing_download:
                 download = existing_download
@@ -1073,10 +1149,15 @@ class VideoDownloadService:
             # Apply the channel's quality preset (US-015); unknown presets
             # fall back to 'best' with a warning rather than failing
             opts['format'] = self.format_for_quality(channel.quality_preset)
+            if not parallel:
+                opts['concurrent_fragment_downloads'] = 1
             # Real-time progress reporting (US-010): register with the
             # progress store and stream yt-dlp progress into it
             download_progress_store.start(video_id, channel.id, channel.name, video_title)
-            opts['progress_hooks'] = [download_progress_store.make_progress_hook(video_id)]
+            opts['progress_hooks'] = [
+                download_progress_store.make_progress_hook(video_id),
+                lambda d: fragment_progress.append(True) if d.get('fragment_count') and not fragment_progress else None,
+            ]
             # Capture yt-dlp's real error output. Because ignoreerrors=True makes
             # yt-dlp swallow failures (so one bad video doesn't abort the run),
             # the actual reason is otherwise lost. Routing yt-dlp through this
@@ -1094,7 +1175,8 @@ class VideoDownloadService:
                 logger.debug(f"Using cookie file for download: {cookie_in_opts}")
 
             logger.info(f"Starting download: {video_title} ({video_id})")
-            
+            self._discard_fragment_resume_state(video_id)
+
             with yt_dlp.YoutubeDL(opts) as ydl:
                 # Download the video
                 ydl.download([video_url])
@@ -1250,6 +1332,14 @@ class VideoDownloadService:
             # Always clear from the active-progress display, on every exit
             # path (no-op when the download never registered)
             download_progress_store.finish(video_id)
+            # Single-file downloads never go parallel, so their failures don't
+            # count. No progress but a .ytdl file: not one fragment succeeded.
+            if parallel and 'download' in locals() and download.status == 'failed' and (
+                    fragment_progress or any(Path(self.temp_path).rglob(f"*[[]{video_id}]*.ytdl"))):
+                self._parallel_failures += 1
+                self._parallel_failed_videos.add(video_id)
+                if self._parallel_failures == self.MAX_PARALLEL_FAILURES:
+                    logger.warning("Parallel fragment downloads failed too often: turned off until the next restart")
     
     def process_channel_downloads(self, channel: Channel, db: Session) -> Tuple[bool, int, Optional[str]]:
         """
