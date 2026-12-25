@@ -20,9 +20,11 @@ from sqlalchemy.orm import sessionmaker
 
 import app.nfo_backfill_service as backfill_module
 from app.database import Base, get_db
-from app.models import Channel
+from app.models import Channel, Download
 from app.nfo_backfill_service import NFOBackfillService
 from app.nfo_service import NFOService
+from app.scheduled_download_job import cleanup_old_videos
+from app.time_utils import utc_now
 from main import app
 
 WAIT = 5  # Upper bound in seconds; only reached when a test fails
@@ -193,10 +195,14 @@ class TestPauseAndResume:
         assert service.paused is False
         assert generated_ids(sessions) == {1, 2, 3}
         assert len(gate.dirs) == 3  # No channel was processed twice
+        status = service.get_status()  # Progress covers the whole job, not just the rest
+        assert (status["channels_processed"], status["total_channels"]) == (3, 3)
+        assert status["files_created"] == 9
 
     async def test_resume_does_not_leave_job_stuck_running(self, channels, sessions, service):
         """resume() used to set running=True and then fail with "already running"."""
         service.paused = True
+        service.started_at = utc_now()
         result = await service.resume()
         assert result["status"] == "completed"
         assert (service.running, service.paused) == (False, False)
@@ -287,6 +293,45 @@ class TestDeleteDuringJob:
         assert not channels[2].exists()
         assert generated_ids(sessions) == {3}
         assert service.get_status()["channels_remaining"] == 0
+
+
+    async def test_cleanup_waits_for_nfo_writes(self, channels, sessions, service, gate):
+        """Cleanup removing a folder that is being written would leave the .nfo behind."""
+        video_dir = channels[1] / "Season 2024" / "video1"
+        db = sessions()
+        channel = db.get(Channel, 1)
+        channel.limit = 0
+        db.add(Download(channel_id=1, video_id="v1", title="T", status="completed",
+                        file_exists=True, file_path=str(video_dir / "video1.mkv")))
+        db.commit()
+
+        job = asyncio.create_task(service.regenerate_channel_nfo(1))
+        await gate.wait_entered()
+        cleanup = asyncio.create_task(cleanup_old_videos(channel, db))
+        await asyncio.sleep(0.1)
+        assert video_dir.exists()
+        gate.release.set()
+
+        assert (await job)["files_created"] == 3
+        assert await asyncio.wait_for(cleanup, WAIT) == 1
+        assert not video_dir.exists()
+        db.close()
+
+    async def test_cancelled_request_keeps_lock_until_thread_is_done(
+            self, channels, service, gate):
+        """Cancelling cannot stop the thread, so a deletion must still wait for it."""
+        job = asyncio.create_task(service.regenerate_channel_nfo(1))
+        await gate.wait_entered()
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert gate.active == 1  # The thread is still writing
+        assert service.channel_lock.locked()
+
+        gate.release.set()
+        async with asyncio.timeout(WAIT), service.channel_lock:
+            assert gate.active == 0
+            assert (channels[1] / "Season 2024" / "video1" / "video1.nfo").exists()
 
 
 @pytest.mark.asyncio

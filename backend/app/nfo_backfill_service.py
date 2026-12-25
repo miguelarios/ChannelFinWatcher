@@ -55,6 +55,7 @@ Usage:
 import os
 import logging
 import asyncio
+import functools
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Dict
@@ -106,9 +107,11 @@ class NFOBackfillService:
         self._task: Optional[asyncio.Task] = None
 
         # Held while one channel's NFO files are written (backfill or
-        # regenerate) and while a channel is deleted. Without it, two jobs could
-        # write the same files, or a job could write into a folder that is being
-        # removed, which makes the removal fail halfway.
+        # regenerate) and while media folders are removed (waits_for_nfo_writes).
+        # Without it, two jobs could write the same files, or a job could write
+        # into a folder that is being removed, which makes the removal fail
+        # halfway. Lock order: this one is always taken first, and NFO jobs take
+        # no other lock while holding it, so it cannot deadlock.
         self.channel_lock = asyncio.Lock()
 
         logger.info("NFOBackfillService initialized")
@@ -119,7 +122,7 @@ class NFOBackfillService:
 
     def _claim_job(self) -> None:
         """
-        Mark the job as running and reset its counters.
+        Mark the job as running and reset its counters (kept after a pause).
 
         Why separate and synchronous? There is no await between the check and
         the assignment, so two requests can never both claim the job.
@@ -130,14 +133,28 @@ class NFOBackfillService:
         if self.running:
             raise RuntimeError("Backfill job is already running")
 
+        if not self.paused:
+            self.total_channels = 0
+            self.channels_processed = 0
+            self.files_created = 0
+            self.files_skipped = 0
+            self.files_failed = 0
+            self.started_at = utc_now()
         self.running = True
         self.paused = False
-        self.total_channels = 0
-        self.channels_processed = 0
-        self.files_created = 0
-        self.files_skipped = 0
-        self.files_failed = 0
-        self.started_at = utc_now()
+
+    async def _write_channel(self, work, channel_id: int):
+        """
+        Run one channel's blocking NFO work in a worker thread, under the lock.
+
+        Why shield? Cancelling the caller cannot stop the thread. Without shield
+        the lock would be released while the thread is still writing files.
+        """
+        async def locked():
+            async with self.channel_lock:
+                return await asyncio.to_thread(work, channel_id)
+
+        return await asyncio.shield(locked())
 
     def start_in_background(self) -> None:
         """
@@ -177,8 +194,8 @@ class NFOBackfillService:
         self._claim_job()
         return await self._run_backfill()
 
-    def _channel_ids_needing_backfill(self) -> List[int]:
-        """Get IDs (not ORM objects) so no session outlives its worker thread."""
+    def _channels_needing_backfill(self) -> List[tuple]:
+        """Get (id, name) pairs, not ORM objects, so no session outlives its thread."""
         db = SessionLocal()
         try:
             # Query channels needing backfill
@@ -187,10 +204,10 @@ class NFOBackfillService:
             # - New channels also start with NULL
             # - After backfill completes, we set it to current timestamp
             # - This makes backfill idempotent (can run multiple times safely)
-            rows = db.query(Channel.id).filter(
+            rows = db.query(Channel.id, Channel.name).filter(
                 Channel.nfo_last_generated == None
             ).order_by(Channel.id).all()
-            return [row.id for row in rows]
+            return [(row.id, row.name) for row in rows]
         finally:
             db.close()
 
@@ -199,11 +216,11 @@ class NFOBackfillService:
         logger.info("Starting NFO backfill job")
 
         try:
-            channel_ids = await asyncio.to_thread(self._channel_ids_needing_backfill)
+            channels = await asyncio.to_thread(self._channels_needing_backfill)
 
-            self.total_channels = len(channel_ids)
+            self.total_channels = self.channels_processed + len(channels)
 
-            if not channel_ids:
+            if not channels:
                 logger.info("No channels need NFO backfill")
                 self.paused = False
                 return {
@@ -212,11 +229,11 @@ class NFOBackfillService:
                     "message": "No channels need backfill"
                 }
 
-            logger.info(f"Found {len(channel_ids)} channels needing NFO backfill")
+            logger.info(f"Found {len(channels)} channels needing NFO backfill")
 
             # Process each channel sequentially
             # Why sequential? Prevents disk I/O overload from parallel processing
-            for channel_id in channel_ids:
+            for channel_id, channel_name in channels:
                 # Check pause flag before each channel
                 if self.paused:
                     logger.info(f"Backfill paused at channel {self.channels_processed}/{self.total_channels}")
@@ -229,8 +246,15 @@ class NFOBackfillService:
                 # Process this channel
                 # Why to_thread? Reading and writing thousands of files on the
                 # event loop would freeze every other request until it is done
-                async with self.channel_lock:
-                    await asyncio.to_thread(self._process_channel, channel_id)
+                # Only the event loop updates the progress fields that the API reads
+                self.current_channel_id = channel_id
+                self.current_channel_name = channel_name
+                created, skipped, failed = await self._write_channel(
+                    self._process_channel, channel_id)
+                self.files_created += created
+                self.files_skipped += skipped
+                self.files_failed += failed
+                self.channels_processed += 1
 
             # Job completed (a pause during the last channel has nothing left to pause)
             self.paused = False
@@ -420,8 +444,7 @@ class NFOBackfillService:
             if result["success"]:
                 print(f"Created {result['files_created']} NFO files")
         """
-        async with self.channel_lock:
-            return await asyncio.to_thread(self._regenerate_channel_nfo, channel_id)
+        return await self._write_channel(self._regenerate_channel_nfo, channel_id)
 
     def _regenerate_channel_nfo(self, channel_id: int) -> Dict:
         """Blocking part of regenerate_channel_nfo(); runs in a worker thread."""
@@ -565,7 +588,7 @@ class NFOBackfillService:
     # PRIVATE METHODS - INTERNAL PROCESSING
     # =========================================================================
 
-    def _process_channel(self, channel_id: int) -> None:
+    def _process_channel(self, channel_id: int) -> tuple:
         """
         Process NFO backfill for a single channel (blocking; runs in a worker thread).
 
@@ -577,6 +600,9 @@ class NFOBackfillService:
 
         Args:
             channel_id: Database ID of the channel
+
+        Returns:
+            tuple: (files_created, files_skipped, files_failed)
 
         Why a session per channel?
         - The session stays inside the one thread that uses it
@@ -593,6 +619,11 @@ class NFOBackfillService:
         - Only sets timestamp if channel completes successfully
         - Individual file failures are logged but don't fail entire channel
         """
+        # Initialize counters for this channel
+        channel_files_created = 0
+        channel_files_skipped = 0
+        channel_files_failed = 0
+
         db = SessionLocal()
         try:
             channel = db.query(Channel).filter(
@@ -601,26 +632,17 @@ class NFOBackfillService:
             ).first()
             if not channel:
                 logger.info(f"Channel {channel_id} was deleted or already has NFO files, skipping")
-                self.channels_processed += 1
-                return
-
-            self.current_channel_id = channel.id
-            self.current_channel_name = channel.name
+                return 0, 0, 0
 
             logger.info(f"Processing NFO backfill for channel: {channel.name} (ID: {channel.id})")
 
             # Verify channel directory exists
             if not channel.directory_path or not os.path.exists(channel.directory_path):
                 logger.warning(f"Channel directory not found for {channel.name}: {channel.directory_path}")
-                self.channels_processed += 1
-                return
+                return 0, 0, 0
 
             channel_dir = channel.directory_path
 
-            # Initialize counters for this channel
-            channel_files_created = 0
-            channel_files_skipped = 0
-            channel_files_failed = 0
             # Track failed files with error details for this channel
             failed_files = []
 
@@ -676,11 +698,6 @@ class NFOBackfillService:
                     # None means file already exists (skipped)
                     channel_files_skipped += 1
 
-            # Update global counters
-            self.files_created += channel_files_created
-            self.files_skipped += channel_files_skipped
-            self.files_failed += channel_files_failed
-
             # Mark channel as completed (set timestamp)
             # Why update here? Only after all NFO files generated successfully
             # (or with minimal failures - we still mark as done to avoid re-processing)
@@ -699,14 +716,13 @@ class NFOBackfillService:
                     logger.error(f"  - {failure['file']}: {failure['error']}")
                     logger.error(f"    Path: {failure['path']}")
 
-            self.channels_processed += 1
-
         except Exception as e:
             logger.error(f"Error processing channel {channel_id}: {e}")
             # Don't mark as completed - will be retried on next backfill run
-            self.channels_processed += 1  # Still increment to continue with other channels
         finally:
             db.close()
+
+        return channel_files_created, channel_files_skipped, channel_files_failed
 
     def _generate_tvshow_nfo(self, channel: Channel, channel_dir: str, overwrite: bool = False) -> tuple:
         """
@@ -932,3 +948,18 @@ class NFOBackfillService:
 # Global backfill service instance (singleton pattern)
 # Why singleton? Maintains shared state across API calls (running, paused, progress)
 nfo_backfill_service = NFOBackfillService()
+
+
+def waits_for_nfo_writes(func):
+    """
+    Decorator for async functions that remove media folders.
+
+    Holds off the removal until no NFO job is writing files (at most one
+    channel's worth), and keeps NFO jobs waiting until the removal is done.
+    """
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        async with nfo_backfill_service.channel_lock:
+            return await func(*args, **kwargs)
+
+    return wrapper

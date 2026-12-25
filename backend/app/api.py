@@ -20,6 +20,7 @@ from app.youtube_service import youtube_service
 from app.metadata_service import metadata_service
 from app.video_download_service import video_download_service
 from app.scheduled_download_job import cleanup_old_videos
+from app.nfo_backfill_service import waits_for_nfo_writes
 from app.utils import update_channel_in_yaml, remove_channel_from_yaml, sync_setting_to_yaml, get_default_video_limit as get_default_limit_setting, get_default_quality_preset, channel_dir_name
 from app.time_utils import utc_now, utc_from_timestamp
 from app.schemas import (
@@ -582,20 +583,8 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         )
 
 
-async def _wait_for_nfo_writes():
-    """
-    Hold off a channel deletion until no NFO job is writing files.
-
-    A job that adds a file while the folder is being removed makes the removal
-    fail halfway. The wait is at most one channel's worth of NFO files.
-    """
-    from app.nfo_backfill_service import nfo_backfill_service
-
-    async with nfo_backfill_service.channel_lock:
-        yield
-
-
-@router.delete("/channels/{channel_id}", dependencies=[Depends(_wait_for_nfo_writes)])
+@router.delete("/channels/{channel_id}")
+@waits_for_nfo_writes
 async def delete_channel(
     channel_id: int, 
     delete_media: bool = False,
