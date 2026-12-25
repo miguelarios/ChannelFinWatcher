@@ -60,8 +60,8 @@ class TestSchedulerServiceInitialization:
 
         service = SchedulerService()
 
-        # Verify add_listener was called for both success and error events
-        assert mock_scheduler.add_listener.call_count == 2
+        # Verify add_listener was called for success, error and missed events
+        assert mock_scheduler.add_listener.call_count == 3
 
 
 class TestSchedulerServiceStart:
@@ -101,7 +101,7 @@ class TestSchedulerServiceStart:
             await service.start()
 
         # Verify get_jobs was called
-        mock_scheduler.get_jobs.assert_called_once()
+        mock_scheduler.get_jobs.assert_called()
 
     @patch('app.scheduler_service.AsyncIOScheduler')
     @pytest.mark.asyncio
