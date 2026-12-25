@@ -117,7 +117,8 @@ own settings.
 ## How downloading works
 
 - **Recent videos only** — a fast, lightweight query lists a channel's newest
-  uploads. **Shorts and live streams are filtered out.** Only the configured
+  uploads. **Shorts are filtered out. Running live streams and upcoming
+  premieres are skipped until they are finished videos.** Only the configured
   number of most-recent regular videos are kept.
 - **No duplicates** — the app tracks what it has by database + files on disk.
   Already-downloaded videos are skipped; missing files are re-downloaded; files

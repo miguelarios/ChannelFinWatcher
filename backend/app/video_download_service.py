@@ -74,6 +74,15 @@ class VideoDownloadService:
     RETRY_BACKOFF_SECONDS = 10
     MAX_AUTO_RETRIES = 5
 
+    # yt-dlp live_status values of videos that are not finished yet. A running stream would be
+    # recorded until it ends, and a coming premiere has nothing to download. Finished
+    # streams ('was_live') are normal videos.
+    UNFINISHED_LIVE_STATUSES = ('is_live', 'is_upcoming')
+    UNFINISHED_LIVE_MESSAGE = (
+        "This is a live stream or premiere that has not finished yet. "
+        "It is downloaded once it is a regular video."
+    )
+
     def __init__(self):
         """
         Initialize the video download service with yt-dlp configuration.
@@ -903,6 +912,7 @@ class VideoDownloadService:
                             'webpage_url': entry.get('webpage_url') or entry.get('url') or f"https://www.youtube.com/watch?v={video_id}",
                             'channel': entry.get('channel') or entry.get('uploader'),
                             'channel_id': entry.get('channel_id') or channel_id,
+                            'live_status': entry.get('live_status'),
                         }
 
                         # Validate video info
@@ -1013,7 +1023,7 @@ class VideoDownloadService:
             Download.video_id == video_id,
             Download.channel_id == channel.id
         ).first()
-        if download:
+        if download and error != self.UNFINISHED_LIVE_MESSAGE:
             download.retry_count = 0 if success else download.retry_count + 1
             db.commit()
 
@@ -1049,6 +1059,7 @@ class VideoDownloadService:
                 return True, None
             
             # Create or update download record
+            previous_state = existing_download and (existing_download.status, existing_download.error_message)
             if existing_download:
                 download = existing_download
                 download.status = 'downloading'
@@ -1083,6 +1094,17 @@ class VideoDownloadService:
             # logger lets us translate the failure into a friendly message below.
             error_capture = YtdlpErrorCapture(logger)
             opts['logger'] = error_capture
+
+            # Safety net for streams that the channel listing did not flag as live
+            unfinished_live = []
+
+            def skip_unfinished_live(info, *, incomplete):
+                if info.get('live_status') in self.UNFINISHED_LIVE_STATUSES:
+                    unfinished_live.append(info['live_status'])
+                    return self.UNFINISHED_LIVE_MESSAGE
+                return None
+
+            opts['match_filter'] = skip_unfinished_live
             video_url = f"https://www.youtube.com/watch?v={video_id}"
 
             # Verify the cookie file referenced in options is still present on disk
@@ -1189,6 +1211,16 @@ class VideoDownloadService:
 
                     logger.info(f"Successfully downloaded: {video_title} → {video_file_path}")
                     return True, None
+                elif unfinished_live:
+                    # Not a failure: leave no trace, so a later run handles it like a new video
+                    if previous_state:
+                        download.status, download.error_message = previous_state
+                    else:
+                        db.delete(download)
+                    db.commit()
+
+                    logger.info(f"Skipped {video_title} ({video_id}): {unfinished_live[0]}")
+                    return False, self.UNFINISHED_LIVE_MESSAGE
                 else:
                     # FAILURE: yt-dlp completed but no video file found
                     # This happens when yt-dlp encounters errors but doesn't throw (ignoreerrors=True)
@@ -1324,6 +1356,12 @@ class VideoDownloadService:
             existing_videos = []
 
             for video_info in videos:
+                # Skipped here and not in get_recent_videos, where a shorter list
+                # would look like a broken listing and trigger the fallbacks
+                if video_info.get('live_status') in self.UNFINISHED_LIVE_STATUSES:
+                    logger.info(f"Skipping {video_info['title']} ({video_info['id']}): {video_info['live_status']}")
+                    continue
+
                 should_download, existing_download = self.should_download_video(video_info['id'], channel, db)
 
                 if should_download:
