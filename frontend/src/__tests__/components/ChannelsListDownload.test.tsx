@@ -27,6 +27,7 @@ const json = (data: unknown, status = 200) => ({
 
 type Reply = () => unknown
 let start: Reply
+let active: Reply
 let history: Record<number, Reply>
 let inFlight: number
 let maxInFlight: number
@@ -52,38 +53,58 @@ describe('ChannelsList background download', () => {
     jest.useFakeTimers()
     inFlight = maxInFlight = 0
     start = () => json({ success: null, status: 'started', last_history_id: 7 })
+    active = () => json({ active: [], count: 0, manual_pending: [] })
     history = {}
     global.fetch = jest.fn(async (url: string) => {
       const match = url.match(/channels\/(\d+)\/download-history/)
-      if (!match) return start()
+      if (url.endsWith('/download?background=true')) return start()
       maxInFlight = Math.max(maxInFlight, ++inFlight)
       await Promise.resolve()
       inFlight--
-      return history[Number(match[1])]()
+      return match ? history[Number(match[1])]() : active()
     }) as jest.Mock
   })
   afterEach(() => jest.useRealTimers())
 
-  it('reports the start, then the result of the new run only, then stops polling', async () => {
+  it('waits while the backend lists the download, then reports it and stops polling', async () => {
     renderList()
-    history[1] = () => json([{ id: 7, status: 'completed', videos_downloaded: 9 }])
+    active = () => json({ manual_pending: [1] })
     await clickDownload(0)
 
     expect(urls('background=true')).toEqual(['/api/v1/channels/1/download?background=true'])
-    expect(screen.getByText('Download started for Channel 1')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Download started for Channel 1')
 
-    await advance(3000) // still the record of an earlier run
-    history[1] = () => json([{ id: 8, status: 'running', videos_downloaded: 0 }])
-    await advance(3000)
-    expect(screen.queryByText(/Successfully/)).not.toBeInTheDocument()
+    await advance(6000)
+    expect(urls('downloads/active')).toHaveLength(2)
+    expect(urls('download-history')).toHaveLength(0)
 
+    // Cannot be started again meanwhile
+    fireEvent.click(screen.getAllByTitle('More actions')[0])
+    expect(screen.getByText('Download recent videos')).toBeDisabled()
+
+    active = () => json({ manual_pending: [] })
     history[1] = () => json([{ id: 8, status: 'completed', videos_downloaded: 3 }])
     await advance(3000)
     expect(screen.getByText('Successfully downloaded 3 videos for Channel 1')).toBeInTheDocument()
+    expect(screen.getByText('Download recent videos')).toBeEnabled()
 
-    const polls = urls('download-history').length
+    const calls = (fetch as jest.Mock).mock.calls.length
     await advance(60000)
-    expect(urls('download-history')).toHaveLength(polls)
+    expect(fetch).toHaveBeenCalledTimes(calls)
+  })
+
+  it.each([
+    ['only an older record', [{ id: 7, status: 'completed', videos_downloaded: 9 }]],
+    ['a record left as running', [{ id: 8, status: 'running', videos_downloaded: 0 }]],
+    ['no record', []],
+  ])('tells the user when a restart dropped the download (%s)', async (_, runs) => {
+    renderList()
+    history[1] = () => json(runs)
+    await clickDownload(0)
+    await advance(3000)
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Download for Channel 1 was interrupted by a restart. Please start it again'
+    )
   })
 
   it('shows a queued download as success and a failed run as error', async () => {
@@ -117,34 +138,46 @@ describe('ChannelsList background download', () => {
 
   it('keeps polling after connection errors', async () => {
     renderList()
-    history[1] = () => { throw new TypeError('Failed to fetch') }
+    active = () => { throw new TypeError('Failed to fetch') }
     await clickDownload(0)
     await advance(3000)
-    history[1] = () => json({ detail: 'Backend service unavailable' }, 500)
+    active = () => json({ detail: 'Backend service unavailable' }, 500)
     await advance(3000)
+    active = () => json({ manual_pending: [] })
     history[1] = () => json([{ id: 8, status: 'completed', videos_downloaded: 0 }])
     await advance(3000)
     expect(screen.getByText('No new videos to download for Channel 1')).toBeInTheDocument()
   })
 
+  it('gives up after two minutes without any answer', async () => {
+    renderList()
+    active = () => { throw new TypeError('Failed to fetch') }
+    await clickDownload(0)
+    await advance(120000)
+    expect(screen.getByRole('alert')).toHaveTextContent('Lost connection to the server')
+    await advance(60000)
+    expect(urls('downloads/active')).toHaveLength(40)
+  })
+
   it('stops on unmount', async () => {
     const { unmount } = renderList()
-    history[1] = () => json([])
+    active = () => json({ manual_pending: [1] })
     await clickDownload(0)
     await advance(3000)
     unmount()
-    await advance(60000)
-    expect(urls('download-history')).toHaveLength(1)
+    expect(jest.getTimerCount()).toBe(0)
   })
 
-  it('gives up when no result ever comes', async () => {
-    renderList()
-    history[1] = () => json([])
+  it('does nothing when the start is answered after unmount', async () => {
+    let answer: (value: unknown) => void = () => {}
+    start = () => new Promise((resolve) => { answer = resolve })
+    const { unmount } = renderList()
     await clickDownload(0)
-    await advance(2 * 60 * 60 * 1000 + 6000)
-    const polls = urls('download-history').length
+    unmount()
+    answer(json({ status: 'started', last_history_id: 7 }))
     await advance(60000)
-    expect(urls('download-history')).toHaveLength(polls)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
   })
 
   it('reports a rejected request', async () => {

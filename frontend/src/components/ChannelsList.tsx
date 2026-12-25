@@ -52,15 +52,14 @@ export interface Channel {
   backdrop_image_path?: string
 }
 
-// How often to ask for the result of background downloads, and when to stop
-// asking (a backend restart drops waiting downloads without a result)
+// How often to ask for the result of background downloads, and after how many
+// polls in a row without an answer to stop (2 minutes: survives a restart)
 const DOWNLOAD_POLL_INTERVAL_MS = 3000
-const DOWNLOAD_POLL_LIMIT_MS = 2 * 60 * 60 * 1000
+const DOWNLOAD_POLL_MAX_FAILURES = 40
 
 interface PendingDownload {
   name: string
   lastHistoryId: number // the run's own history record has a higher id
-  giveUpAt: number
 }
 
 interface ChannelsListProps {
@@ -119,9 +118,12 @@ export function ChannelsList({
   const [downloadSuccess, setDownloadSuccess] = useState<string>('')
   // Background downloads whose result is not known yet, by channel id
   const [pendingDownloads, setPendingDownloads] = useState<Record<number, PendingDownload>>({})
+  const mountedRef = useRef(true)
   const downloadMessageTimer = useRef<ReturnType<typeof setTimeout>>()
 
   const showDownloadMessages = (successes: string[], errors: string[]) => {
+    if (!mountedRef.current) return // the user left before the request was answered
+
     setDownloadSuccess(successes.join('. '))
     setDownloadError(errors.join('. '))
 
@@ -133,61 +135,72 @@ export function ChannelsList({
     }, 5000)
   }
 
-  useEffect(() => () => clearTimeout(downloadMessageTimer.current), [])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimeout(downloadMessageTimer.current)
+    }
+  }, [])
 
-  // Report the result of background downloads. Channels are asked one after the
+  // Report the result of background downloads. Requests run one after the
   // other, so this never uses more than one connection.
   useEffect(() => {
-    const ids = Object.keys(pendingDownloads).map(Number)
-    if (ids.length === 0) return
+    if (Object.keys(pendingDownloads).length === 0) return
 
     const controller = new AbortController()
+    let failedPolls = 0
+
+    const getJson = async (url: string) => {
+      const response = await fetch(url, { signal: controller.signal })
+      if (response.status === 404) return null
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      return response.json()
+    }
 
     const poll = async () => {
-      const finished: number[] = []
+      const remaining = { ...pendingDownloads }
       const successes: string[] = []
       const errors: string[] = []
 
-      for (const id of ids) {
-        const { name, lastHistoryId, giveUpAt } = pendingDownloads[id]
-        try {
-          const response = await fetch(`/api/v1/channels/${id}/download-history?limit=1`, {
-            signal: controller.signal,
-          })
-          if (response.status === 404) {
-            finished.push(id) // channel was removed
-            continue
-          }
-          const run = response.ok ? (await response.json())[0] : undefined
-          if (run && run.id > lastHistoryId && run.status !== 'running') {
-            finished.push(id)
+      try {
+        const { manual_pending: stillPending } = await getJson('/api/v1/downloads/active')
+        for (const [id, { name, lastHistoryId }] of Object.entries(pendingDownloads)) {
+          if (stillPending.includes(Number(id))) continue
+
+          const runs = await getJson(`/api/v1/channels/${id}/download-history?limit=1`)
+          delete remaining[Number(id)]
+          if (!runs) continue // channel was removed
+
+          const run = runs[0]
+          if (!run || run.id <= lastHistoryId || run.status === 'running') {
+            errors.push(`Download for ${name} was interrupted by a restart. Please start it again`)
+          } else if (run.status !== 'completed') {
+            errors.push(`Download failed for ${name}: ${run.error_message || 'Unknown error'}`)
+          } else if (run.videos_downloaded > 0) {
             const count = run.videos_downloaded
-            if (run.status !== 'completed') {
-              errors.push(`Download failed for ${name}: ${run.error_message || 'Unknown error'}`)
-            } else if (count > 0) {
-              successes.push(`Successfully downloaded ${count} video${count === 1 ? '' : 's'} for ${name}`)
-            } else {
-              successes.push(`No new videos to download for ${name}`)
-            }
-            continue
+            successes.push(`Successfully downloaded ${count} video${count === 1 ? '' : 's'} for ${name}`)
+          } else {
+            successes.push(`No new videos to download for ${name}`)
           }
-        } catch {
-          // Connection problem: the download goes on without us, ask again later
         }
+        failedPolls = 0
+      } catch {
+        // Connection problem: the download goes on without us, ask again later
         if (controller.signal.aborted) return
-        if (Date.now() > giveUpAt) {
-          finished.push(id)
-          errors.push(`No result yet for ${name}. Check the Dashboard for its status`)
+        if (++failedPolls >= DOWNLOAD_POLL_MAX_FAILURES) {
+          showDownloadMessages([], ['Lost connection to the server. Reload the page to see the download status'])
+          setPendingDownloads({})
+        } else {
+          timer = setTimeout(poll, DOWNLOAD_POLL_INTERVAL_MS)
         }
+        return
       }
       if (controller.signal.aborted) return
 
       if (successes.length || errors.length) showDownloadMessages(successes, errors)
-      if (finished.length) {
-        // Re-runs this effect for the remaining channels
-        setPendingDownloads((pending) =>
-          Object.fromEntries(Object.entries(pending).filter(([id]) => !finished.includes(Number(id))))
-        )
+      if (Object.keys(remaining).length < Object.keys(pendingDownloads).length) {
+        setPendingDownloads(remaining) // re-runs this effect for the others
       } else {
         timer = setTimeout(poll, DOWNLOAD_POLL_INTERVAL_MS)
       }
@@ -534,12 +547,7 @@ export function ChannelsList({
         showDownloadMessages([`Download ${result.status === 'queued' ? 'queued' : 'started'} for ${name}`], [])
         setPendingDownloads((pending) => ({
           ...pending,
-          [channelId]: {
-            name,
-            // After a repeated click the first request's marker is still the right one
-            lastHistoryId: pending[channelId]?.lastHistoryId ?? result.last_history_id ?? 0,
-            giveUpAt: Date.now() + DOWNLOAD_POLL_LIMIT_MS,
-          },
+          [channelId]: { name, lastHistoryId: result.last_history_id ?? 0 },
         }))
       } else {
         const errorData = await response.json().catch(() => ({}))
@@ -920,7 +928,7 @@ export function ChannelsList({
                               downloadChannelVideos(channel.id, e)
                               setOpenMenuChannelId(null)
                             }}
-                            disabled={downloadingChannelId === channel.id || !channel.enabled}
+                            disabled={downloadingChannelId === channel.id || !!pendingDownloads[channel.id] || !channel.enabled}
                             className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed flex items-center"
                           >
                             <DownloadIcon className={`h-4 w-4 mr-2 ${downloadingChannelId === channel.id || pendingDownloads[channel.id] ? 'animate-pulse' : ''}`} />
@@ -1024,7 +1032,7 @@ export function ChannelsList({
 
       {/* === DOWNLOAD SUCCESS DISPLAY === */}
       {downloadSuccess && (
-        <div className="mt-4 p-3 bg-green-50 border border-green-200 rounded-md">
+        <div role="status" className="mt-4 p-3 bg-green-50 border border-green-200 rounded-md">
           <div className="flex items-center">
             <CheckCircleIcon className="h-4 w-4 text-green-600 mr-2" />
             <span className="text-sm text-green-700">{downloadSuccess}</span>
@@ -1040,7 +1048,7 @@ export function ChannelsList({
 
       {/* === DOWNLOAD ERROR DISPLAY === */}
       {downloadError && (
-        <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-md">
+        <div role="alert" className="mt-4 p-3 bg-red-50 border border-red-200 rounded-md">
           <div className="flex items-center">
             <AlertCircleIcon className="h-4 w-4 text-red-600 mr-2" />
             <span className="text-sm text-red-700">{downloadError}</span>

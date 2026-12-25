@@ -1071,8 +1071,8 @@ async def trigger_channel_download(
 
     With background=true the response is sent before the download runs. Status
     is then "started" or "queued", and the result is the first record in
-    GET /channels/{id}/download-history with an id above last_history_id whose
-    status is no longer "running".
+    GET /channels/{id}/download-history with an id above last_history_id, once
+    the channel has left manual_pending in GET /downloads/active.
 
     Args:
         channel_id: Database ID of the channel to download from
@@ -1131,8 +1131,8 @@ async def trigger_channel_download(
 
     scheduler_running = bool(scheduler_running_flag and scheduler_running_flag.value == "true")
 
-    if background and (not scheduler_running or background_downloads.is_pending(channel_id)):
-        return background_downloads.start(db, channel_id)
+    if background:
+        return background_downloads.start(db, channel_id, scheduler_running)
 
     if scheduler_running:
         # Scheduler is running - queue this manual request
@@ -1141,7 +1141,7 @@ async def trigger_channel_download(
         )
 
         try:
-            position = add_to_queue(db, channel_id, unique=background)
+            position = add_to_queue(db, channel_id)
 
             # Return 202 Accepted with queue status
             return DownloadTriggerResponse(
@@ -1151,10 +1151,7 @@ async def trigger_channel_download(
                 success=None,
                 videos_downloaded=None,
                 error_message=None,
-                download_history_id=None,
-                last_history_id=(
-                    background_downloads.latest_history_id(db, channel_id) if background else None
-                )
+                download_history_id=None
             )
 
         except Exception as e:
@@ -1382,12 +1379,21 @@ async def get_active_downloads():
 
     Example:
         GET /api/v1/downloads/active
-        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1}
+        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1,
+                   "manual_pending": [3, 7]}
+
+    manual_pending lists the channels whose background download is waiting or
+    running, so a client notices when a restart dropped its request.
     """
     from app.progress_store import download_progress_store
+    from app import background_downloads
 
     active = download_progress_store.snapshot()
-    return {"active": active, "count": len(active)}
+    return {
+        "active": active,
+        "count": len(active),
+        "manual_pending": background_downloads.pending_channel_ids(),
+    }
 
 
 async def _progress_event_stream(request: Request):

@@ -16,6 +16,7 @@ from app import background_downloads
 from app.database import Base, get_db
 from app.models import ApplicationSettings, Channel, DownloadHistory
 from app.manual_trigger_queue import get_queue
+from app.scheduled_download_job import channel_download_job
 from main import app
 
 SERVICE = "app.video_download_service.video_download_service.process_channel_downloads"
@@ -91,6 +92,10 @@ async def post(client, channel_id, query="?background=true"):
     return await client.post(f"/api/v1/channels/{channel_id}/download{query}")
 
 
+async def pending(client):
+    return (await client.get("/api/v1/downloads/active")).json()["manual_pending"]
+
+
 async def until(condition):
     while not condition():
         await asyncio.sleep(0.01)
@@ -132,8 +137,10 @@ def test_answers_while_download_is_running_and_uses_own_session(env):
 
         await until(lambda: fake.calls)
         assert fake.running == 1  # still blocked although the response is here
+        assert await pending(client) == [1]
         fake.release.set()
         await idle()
+        assert await pending(client) == []
         assert fake.sessions[0] not in request_sessions
         assert history(Session, 1)[-1] == (2, "completed", None)
 
@@ -211,23 +218,20 @@ def test_cleanup_runs_after_success_and_its_error_does_not_fail_the_run(env):
     assert [row[1] for row in history(Session, 1)] == ["completed"]
 
 
-def test_waits_for_scheduled_job_that_started_before_its_turn(env):
+def test_waits_while_a_scheduled_job_runs(env):
+    """Covers a click during the job and a job that starts before a channel's turn."""
     Session, fake, _ = env
+    set_scheduler(Session, "true")
+    fake.release.set()
 
     async def scenario(client):
-        await post(client, 1)
-        await post(client, 2)
-        await until(lambda: fake.calls)
-        set_scheduler(Session, "true")
-        # Already waiting here, so it must not go into the scheduler's queue as well
-        assert (await post(client, 2)).json()["status"] == "queued"
-        with Session() as db:
-            assert get_queue(db) == []
-
-        fake.release.set()
-        await until(lambda: not background_downloads.is_pending(1))
+        answers = [(await post(client, i)).json()["status"] for i in (1, 2, 1)]
+        assert answers == ["queued"] * 3
         await asyncio.sleep(0.1)
-        assert fake.calls == [1]
+        assert fake.calls == []
+        assert await pending(client) == [1, 2]
+        with Session() as db:
+            assert get_queue(db) == []  # only one of the two queues may hold it
         set_scheduler(Session, "false")
         await idle()
         assert fake.calls == [1, 2]
@@ -235,18 +239,63 @@ def test_waits_for_scheduled_job_that_started_before_its_turn(env):
     run(scenario)
 
 
-def test_click_during_scheduled_job_uses_existing_queue_once(env):
+def test_scheduled_job_starting_second_is_not_skipped_and_adds_one_run(env):
+    """Existing overlap: a manual run does not hold back the schedule."""
     Session, fake, _ = env
-    set_scheduler(Session, "true")
 
     async def scenario(client):
-        answers = [(await post(client, i)).json() for i in (1, 2, 1)]
-        assert [(a["status"], a["position"]) for a in answers] == [("queued", 1), ("queued", 2), ("queued", 1)]
+        for i in (1, 2):
+            await post(client, i)
+        await until(lambda: fake.calls)
+        with patch("app.scheduled_download_job.SessionLocal", Session):
+            job = asyncio.create_task(channel_download_job(3))
+            await until(lambda: 3 in fake.calls)
+            assert fake.max_running == 2
+            fake.release.set()
+            await job
+        await idle()
+        assert fake.calls == [1, 3, 2]
 
     run(scenario)
-    with Session() as db:
-        assert [entry["channel_id"] for entry in get_queue(db)] == [1, 2]
-    assert fake.calls == []
+
+
+def test_does_not_start_while_the_channel_is_being_deleted(env, monkeypatch):
+    """With threaded deletes, the row still exists while files are removed."""
+    Session, fake, _ = env
+    fake.release.set()
+
+    async def scenario(client):
+        lock = asyncio.Lock()
+        monkeypatch.setattr(background_downloads, "_media_delete_lock", lock)
+        async with lock:
+            await post(client, 1)
+            await asyncio.sleep(0.1)
+            assert fake.calls == []
+            with Session() as db:
+                db.delete(db.get(Channel, 1))
+                db.commit()
+        await idle()
+        assert fake.calls == []
+
+    run(scenario)
+
+
+def test_channel_deleted_during_its_download(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        await post(client, 1)
+        await post(client, 2)
+        await until(lambda: fake.calls)
+        with patch("app.api.remove_channel_from_yaml"):
+            assert (await client.delete("/api/v1/channels/1")).status_code == 200
+        fake.error = RuntimeError("row is gone")
+        fake.release.set()
+        await idle()
+        assert fake.calls == [1, 2]  # the next channel is not affected
+
+    run(scenario)
+    assert history(Session, 1) == []  # no record for a channel that is gone
 
 
 def test_unknown_and_disabled_channels_are_rejected(env):

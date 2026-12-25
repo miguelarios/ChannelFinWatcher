@@ -9,15 +9,20 @@ Design:
 - One worker, one channel at a time: downloads are sequential on purpose, and a
   single task needs a single thread of asyncio's small default thread pool.
 - State lives in memory and is only touched from the event loop, so it needs no
-  lock. Channels still waiting are lost on restart; the user clicks again.
+  lock. Channels still waiting are lost on restart; the UI sees that they are no
+  longer pending and tells the user to click again.
+- Clicks during a scheduled job wait here too, not in manual_trigger_queue: only
+  the global job empties that queue, and it drops entries after 30 minutes.
 """
 import asyncio
+import contextlib
 import logging
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app import overlap_prevention
 from app.database import SessionLocal
 from app.models import ApplicationSettings, Channel, DownloadHistory
 from app.scheduled_download_job import _create_failed_history_record, cleanup_old_videos
@@ -27,6 +32,11 @@ from app.video_download_service import video_download_service
 logger = logging.getLogger(__name__)
 
 SCHEDULER_CHECK_SECONDS = 5
+
+# Lock held while a channel's files are being removed, in versions where the
+# removal runs in a thread. Without such a lock the removal blocks the event
+# loop, so nothing here can run in the middle of it.
+_media_delete_lock = getattr(overlap_prevention, "media_delete_lock", None) or contextlib.nullcontext()
 
 # Channel id -> newest history id when it was requested. Insertion order is the
 # run order; the first entry is the one being processed.
@@ -43,12 +53,12 @@ def latest_history_id(db: Session, channel_id: int) -> Optional[int]:
     ).scalar()
 
 
-def is_pending(channel_id: int) -> bool:
-    """Whether a background run of this channel is waiting or running."""
-    return channel_id in _pending
+def pending_channel_ids() -> List[int]:
+    """Return the channels whose background run is waiting or running."""
+    return list(_pending)
 
 
-def start(db: Session, channel_id: int) -> DownloadTriggerResponse:
+def start(db: Session, channel_id: int, scheduler_running: bool) -> DownloadTriggerResponse:
     """
     Register a channel for a background download and return at once.
 
@@ -59,6 +69,7 @@ def start(db: Session, channel_id: int) -> DownloadTriggerResponse:
     Args:
         db: Session of the request (only used here, never by the worker)
         channel_id: Channel to download
+        scheduler_running: Whether a scheduled job has to finish first
 
     Returns:
         DownloadTriggerResponse with status 'started' or 'queued'
@@ -71,9 +82,10 @@ def start(db: Session, channel_id: int) -> DownloadTriggerResponse:
         _worker = asyncio.create_task(_run_pending())
 
     ahead = list(_pending).index(channel_id)
+    waiting = ahead > 0 or scheduler_running
     return DownloadTriggerResponse(
-        status="queued" if ahead else "started",
-        message="Waiting for other manual downloads." if ahead else "Download started.",
+        status="queued" if waiting else "started",
+        message="Waiting for other downloads to finish." if waiting else "Download started.",
         position=ahead or None,
         last_history_id=_pending[channel_id],
     )
@@ -100,10 +112,8 @@ async def _wait_for_scheduled_job():
     """
     Wait until no scheduled download job is running.
 
-    Waiting, instead of handing over to manual_trigger_queue, because only the
-    global job empties that queue: after a per-channel job the request would be
-    lost. The lock is not taken either, as a scheduled run that finds it taken
-    is skipped entirely.
+    The job's lock is not taken for the manual run, because a scheduled run that
+    finds it taken is skipped entirely.
     """
     while True:
         # New session per check, so no pooled connection is held while waiting
@@ -121,7 +131,8 @@ async def _run_channel(channel_id: int):
     db = SessionLocal()
     try:
         # Minutes may have passed since the click, so look at the channel again
-        channel = db.query(Channel).filter(Channel.id == channel_id).first()
+        async with _media_delete_lock:
+            channel = db.query(Channel).filter(Channel.id == channel_id).first()
         if not channel:
             logger.info(f"Channel {channel_id} was deleted before its download started, skipping")
             return
