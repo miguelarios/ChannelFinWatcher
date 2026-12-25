@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react'
 import { Settings as SettingsIcon, Save, AlertCircle, CheckCircle, Info, Clock, Calendar, FileText } from 'lucide-react'
 import { NfoBackfillManager } from './NfoBackfillManager'
+import { forgetViews } from '@/lib/viewCache'
 
 /**
  * Interface for the default video limit settings response from API.
@@ -480,6 +481,7 @@ export function Settings() {
       }
 
       const data = await response.json()
+      forgetViews()
       setOriginalCronExpression(cronExpression)
       setSchedulerSuccess(
         `Schedule updated successfully: ${data.human_readable}`
@@ -598,6 +600,7 @@ export function Settings() {
           throw new Error(errorData.detail || 'Failed to apply schedule')
         }
 
+        forgetViews()
         // Update original cron expression to match saved value
         setOriginalCronExpression(cronExpression)
       }
@@ -617,6 +620,7 @@ export function Settings() {
       }
 
       const data = await response.json()
+      forgetViews()
       setSchedulerEnabled(enabled)
       setSchedulerSuccess(
         enabled
