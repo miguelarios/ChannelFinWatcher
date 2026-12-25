@@ -135,6 +135,8 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
     2. Extracts channel metadata using yt-dlp (without downloading videos)
     3. Checks for duplicate channels using YouTube's channel_id
     4. Stores the channel in the database for future monitoring
+    5. Starts downloading the recent videos in the background: the response does
+       not wait for them (see manual_pending in GET /downloads/active)
     
     Args:
         channel: Channel creation data including URL and monitoring settings
@@ -156,6 +158,8 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
             "quality_preset": "best"
         }
     """
+    from app import background_downloads
+
     # Validate custom schedule before doing any expensive work
     channel.schedule_override = _normalize_schedule_override(channel.schedule_override)
 
@@ -197,8 +201,17 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
         channel_quality = get_default_quality_preset(db)
         logger.info(f"Applied default quality preset '{channel_quality}' to new channel: {channel_info['name']}")
 
+    # SQLite would reuse the id of the newest channel once that is deleted. Its
+    # download may still be running then, and this channel would be mistaken for
+    # it. So skip every id that has a download history.
+    last_id = max(
+        db.query(func.max(Channel.id)).scalar() or 0,
+        db.query(func.max(DownloadHistory.channel_id)).scalar() or 0,
+    )
+
     # Create new channel record with extracted YouTube metadata
     db_channel = Channel(
+        id=last_id + 1,
         url=normalized_url,                              # Normalized URL for consistency
         channel_id=channel_info['channel_id'],           # YouTube's unique channel identifier
         name=channel_info['name'],                       # Channel name extracted from YouTube
@@ -236,29 +249,13 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
         logger.warning(f"Metadata processing failed for channel {db_channel.id}: {metadata_errors}")
         # Channel was created successfully, metadata processing is supplementary
         # Don't fail the API call, but log the warnings
-    else:
+    elif db_channel.enabled:
         # === VIDEO DOWNLOADS (Story 005) ===
-        # After successful metadata extraction, automatically start downloading recent videos
-        logger.info(f"🚀 API: Triggering initial video downloads for new channel: {db_channel.name}")
-        logger.info(f"📝 API: Channel details - ID: {db_channel.id}, URL: {db_channel.url}, channel_id: {db_channel.channel_id}, limit: {db_channel.limit}")
-        try:
-            logger.info(f"🔄 API: Calling video_download_service.process_channel_downloads()...")
-            # Worker thread: initial downloads can take minutes of blocking yt-dlp work
-            download_success, videos_downloaded, download_error = await asyncio.to_thread(
-                video_download_service.process_channel_downloads, db_channel, db
-            )
-            logger.info(f"✅ API: process_channel_downloads() returned - success: {download_success}, count: {videos_downloaded}, error: {download_error}")
-            if download_success:
-                logger.info(f"✅ API: Initial download completed for {db_channel.name}: {videos_downloaded} videos downloaded")
-            else:
-                logger.warning(f"⚠️  API: Initial download failed for {db_channel.name}: {download_error}")
-                # Don't fail channel creation if initial downloads fail
-        except Exception as e:
-            logger.error(f"❌ API: Unexpected error during initial downloads for {db_channel.name}: {e}")
-            import traceback
-            logger.error(f"Stack trace: {traceback.format_exc()}")
-            # Don't fail channel creation if downloads encounter errors
-    
+        # Only registered here, the background worker downloads the videos: that
+        # takes minutes, and the web UI's proxy gives up on a request after two
+        logger.info(f"Starting initial video downloads in the background for new channel: {db_channel.name}")
+        background_downloads.start(db, db_channel.id, scheduler_running=False)
+
     # Sync to YAML configuration
     try:
         channel_dict = {

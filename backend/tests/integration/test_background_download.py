@@ -1,4 +1,4 @@
-"""Tests for POST /channels/{id}/download?background=true.
+"""Tests for POST /channels/{id}/download?background=true and the initial download of a new channel.
 
 The requests run on one event loop (httpx + ASGITransport) because TestClient
 starts a new loop per request, which would cancel the background worker.
@@ -322,5 +322,125 @@ def test_default_still_waits_for_the_result(env):
         data = (await request).json()
         assert (data["status"], data["success"], data["videos_downloaded"]) == ("completed", True, 2)
         assert data["download_history_id"] == 1
+
+    run(scenario)
+
+
+# --- Adding a channel -------------------------------------------------------
+
+@pytest.fixture
+def add(env, monkeypatch):
+    """Add channel `name` with YouTube, the YAML file and the scheduler stubbed."""
+    calls = {"yaml": [], "schedule": [], "metadata_ok": True}
+
+    def metadata(db, channel, *args):
+        channel.metadata_status = "completed" if calls["metadata_ok"] else "failed"
+        db.commit()
+        return calls["metadata_ok"], []
+
+    monkeypatch.setattr(
+        "app.api.youtube_service.extract_channel_info",
+        lambda url: (True, {"channel_id": "UC" + url.split("@")[1], "name": url.split("@")[1]}, None),
+    )
+    monkeypatch.setattr("app.api.metadata_service.process_channel_metadata", metadata)
+    monkeypatch.setattr("app.api.update_channel_in_yaml", lambda channel: calls["yaml"].append(channel["name"]))
+    monkeypatch.setattr("app.api._sync_channel_schedule_safe", lambda channel: calls["schedule"].append(channel.name))
+
+    async def add(client, name, **body):
+        return await client.post("/api/v1/channels", json={"url": f"https://www.youtube.com/@{name}", **body})
+
+    add.calls = calls
+    return add
+
+
+def test_adding_a_channel_does_not_wait_for_its_videos(env, add):
+    Session, fake, request_sessions = env
+
+    async def scenario(client):
+        response = await asyncio.wait_for(add(client, "new", schedule_override="0 6 * * *"), 3)
+        assert response.status_code == 200 and response.json()["metadata_status"] == "completed"
+        channel_id = response.json()["id"]
+
+        # Everything but the videos is done
+        assert add.calls["yaml"] == ["new"] and add.calls["schedule"] == ["new"]
+        assert await pending(client) == [channel_id]
+        await until(lambda: fake.running)
+        assert history(Session, channel_id) == []
+        assert fake.sessions[0] not in request_sessions
+
+        # A second attempt finds the channel instead of adding it again
+        again = await add(client, "new")
+        assert again.status_code == 400 and "already being monitored" in again.json()["detail"]
+
+        fake.release.set()
+        await idle()
+        assert [status for _, status, _ in history(Session, channel_id)] == ["completed"]
+        assert fake.calls == [channel_id]
+
+    run(scenario)
+
+
+def test_channels_added_in_a_row_are_downloaded_one_after_the_other(env, add):
+    _, fake, _ = env
+
+    async def scenario(client):
+        ids = [(await asyncio.wait_for(add(client, name), 3)).json()["id"] for name in ("a", "b", "c")]
+        assert await pending(client) == ids
+        fake.release.set()
+        await idle()
+        assert fake.calls == ids and fake.max_running == 1
+
+    run(scenario)
+
+
+def test_initial_download_waits_for_a_scheduled_run(env, add):
+    Session, fake, _ = env
+    set_scheduler(Session, "true")
+
+    async def scenario(client):
+        channel_id = (await add(client, "new")).json()["id"]
+        await asyncio.sleep(0.1)
+        assert fake.calls == [] and await pending(client) == [channel_id]
+        set_scheduler(Session, "false")
+        fake.release.set()
+        await idle()
+        assert fake.calls == [channel_id]
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("metadata_ok, enabled", [(False, True), (True, False)])
+def test_nothing_is_downloaded_without_metadata_or_for_a_disabled_channel(env, add, metadata_ok, enabled):
+    Session, fake, _ = env
+    add.calls["metadata_ok"] = metadata_ok
+
+    async def scenario(client):
+        response = await add(client, "new", enabled=enabled)
+        assert response.status_code == 200
+        assert await pending(client) == [] and fake.calls == []
+        assert history(Session, response.json()["id"]) == []
+        assert add.calls["yaml"] == ["new"]
+
+    run(scenario)
+
+
+def test_channel_added_after_deleting_one_that_is_downloading_gets_its_own_run(env, add):
+    """SQLite reuses the id of a deleted newest channel; the running download would then count for the new one."""
+    Session, fake, _ = env
+
+    async def scenario(client):
+        wrong = (await add(client, "wrong")).json()["id"]
+        await until(lambda: fake.running)
+        with Session() as db:  # written by the real run when it starts
+            db.add(DownloadHistory(channel_id=wrong, status="running"))
+            db.commit()
+        assert (await client.delete(f"/api/v1/channels/{wrong}")).status_code == 200
+
+        right = (await add(client, "right")).json()["id"]
+        assert right != wrong and await pending(client) == [wrong, right]
+        fake.release.set()
+        await idle()
+        assert fake.calls == [wrong, right]
+        assert [status for _, status, _ in history(Session, right)] == ["completed"]
 
     run(scenario)
