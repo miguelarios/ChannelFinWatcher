@@ -283,7 +283,7 @@ class VideoDownloadService:
         download = db.query(Download).filter(Download.video_id == video_id).first()
 
         if download and download.channel_id != channel.id:
-            return not self._is_kept_by_owner(download), None
+            return self._can_take_over(download, channel, db), download
 
         if download:
             if download.status == 'completed' and download.file_exists:
@@ -374,16 +374,31 @@ class VideoDownloadService:
                     return True
         return False
 
-    def _is_kept_by_owner(self, download: Download) -> bool:
+    def _can_take_over(self, download: Download, channel: Channel, db: Session) -> bool:
         """
-        Whether the channel that a video is recorded under has it or still tries to get it.
+        Whether a channel may download a video that is recorded under another channel.
 
-        If not (its cleanup deleted the video, or it is disabled without having it),
-        another channel that lists the video may download it.
+        Only if that channel neither has the video nor still tries to get it (its cleanup
+        deleted the video, or it is disabled), and only if our own cleanup is certain to
+        keep it. Otherwise the channels would download and delete it in turns, in every run.
         """
-        if download.status == 'completed':
-            return download.file_exists
-        return download.channel is not None and download.channel.enabled
+        if download.status == 'completed' and download.file_exists:
+            return False
+        if download.status != 'completed' and download.channel is not None and download.channel.enabled:
+            return False
+        if not download.upload_date:
+            # Cleanup deletes videos without a date first, so one deletion is enough to know
+            return download.deleted_at is None
+
+        # Equal and missing dates count as newer, because cleanup may keep those instead
+        newer = db.query(Download).filter(
+            Download.channel_id == channel.id,
+            Download.status == 'completed',
+            Download.file_exists == True,  # noqa: E712 (SQLAlchemy expression)
+            Download.deleted_at.is_(None),
+            (Download.upload_date >= download.upload_date) | Download.upload_date.is_(None)
+        ).count()
+        return newer < channel.limit
 
     def _remove_partial_copies(self, video_id: str):
         """
@@ -1077,9 +1092,10 @@ class VideoDownloadService:
             # Check if download record already exists
             existing_download = db.query(Download).filter(Download.video_id == video_id).first()
             if existing_download and existing_download.channel_id != channel.id:
-                if self._is_kept_by_owner(existing_download):
+                if not self._can_take_over(existing_download, channel, db):
                     return False, self.HANDLED_ELSEWHERE
-                # Take the video over: start with a new record for this channel
+                # Take the video over: start with a new record for this channel, but keep the date
+                video_info = {**video_info, 'upload_date': existing_download.upload_date}
                 db.delete(existing_download)
                 db.flush()
                 existing_download = None
@@ -1379,14 +1395,17 @@ class VideoDownloadService:
             logger.info(f"Checking which videos are new...")
             new_videos = []
             existing_videos = []
+            taken_over = []  # Downloaded last, when it is known what else the channel keeps
 
             for video_info in videos:
                 should_download, existing_download = self.should_download_video(video_info['id'], channel, db)
 
                 if should_download:
-                    new_videos.append(video_info)
+                    is_taken_over = existing_download and existing_download.channel_id != channel.id
+                    (taken_over if is_taken_over else new_videos).append(video_info)
                 else:
                     existing_videos.append(video_info)
+            new_videos += taken_over
 
             # Log clear summary of what will happen
             if new_videos:

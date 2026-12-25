@@ -8,6 +8,9 @@ every later channel failed as well.
 import asyncio
 import json
 import os
+import random
+from datetime import datetime
+from collections import Counter
 from unittest.mock import patch
 
 import pytest
@@ -20,10 +23,14 @@ from app.utils import channel_dir_name
 from app.video_download_service import VideoDownloadService
 
 
+DELETED = datetime(2026, 1, 3)  # Set by the cleanup of the owner
+
+
 class FakeYoutubeDL:
     """Writes the files that yt-dlp would write, into the folder of the video's host channel."""
     hosts = {}       # video_id -> folder name
     downloaded = []  # video IDs, in order
+    dates = {}       # video_id -> upload date, or None if yt-dlp reports none
     before_download = None
 
     def __init__(self, opts):
@@ -46,7 +53,7 @@ class FakeYoutubeDL:
         with open(path, 'wb') as f:
             f.write(b'complete')
         with open(path[:-4] + '.info.json', 'w') as f:
-            json.dump({'title': video_id, 'upload_date': '20260102'}, f)
+            json.dump({'title': video_id, 'upload_date': self.dates.get(video_id, '20260102')}, f)
         for hook in self.opts['post_hooks']:
             hook(path)
 
@@ -90,11 +97,16 @@ class Library:
         self.db.expire_all()
         return {d.video_id: (d.channel.name, d.status) for d in self.db.query(Download)}
 
+    def kept(self):
+        self.db.expire_all()
+        return {d.video_id for d in self.db.query(Download) if d.status == 'completed' and d.file_exists}
+
 
 @pytest.fixture
 def library(db_engine, db_session, tmp_path):
     session_factory = sessionmaker(autocommit=False, autoflush=False, bind=db_engine)
     FakeYoutubeDL.hosts, FakeYoutubeDL.downloaded, FakeYoutubeDL.before_download = {}, [], None
+    FakeYoutubeDL.dates = {}
 
     async def no_wait(seconds):
         pass
@@ -104,13 +116,13 @@ def library(db_engine, db_session, tmp_path):
         settings.return_value.temp_dir = str(tmp_path / 'temp')
         settings.return_value.cookies_file = str(tmp_path / 'cookies.txt')
         service = VideoDownloadService()
+        service._wait_for_info_json_ready = lambda *args, **kwargs: True  # Saves 0.2 s per video
         library = Library(session_factory, db_session, service)
         service.get_recent_videos = lambda url, limit=10, channel_id=None, **kw: (
             True, [{'id': v, 'title': v} for v in library.listings[channel_id]], None)
         with patch.object(job, 'video_download_service', service), \
                 patch.object(job, 'SessionLocal', session_factory), \
                 patch.object(job.asyncio, 'sleep', no_wait), \
-                patch('app.manual_trigger_queue.video_download_service', service), \
                 patch('app.video_download_service.yt_dlp.YoutubeDL', FakeYoutubeDL):
             yield library
 
@@ -145,7 +157,9 @@ class TestSharedVideos:
         (True, dict(status='failed', file_exists=False), False),    # The owner retries it
         (True, dict(status='failed', file_exists=False, retry_count=5), False),
         (False, dict(status='failed', file_exists=False), True),    # Nobody would retry it
-        (True, dict(status='completed', file_exists=False), True),  # The owner's cleanup deleted it
+        (True, dict(status='completed', file_exists=False), True),  # The file is gone
+        (True, dict(status='completed', file_exists=False, upload_date='20260102', deleted_at=DELETED), True),
+        (True, dict(status='completed', file_exists=False, deleted_at=DELETED), False),  # No date: might not stay
         (False, dict(status='downloading'), True),
     ])
     def test_video_is_taken_over_only_if_the_owner_does_not_keep_it(self, library, owner_enabled, record, taken_over):
@@ -225,6 +239,87 @@ class TestSharedVideos:
 
         assert response.status_code == 200, response.text
         assert response.json()['added'] == 0
+
+
+class TestNoRepeatedDownloads:
+    """A video that no cleanup keeps must not be passed from channel to channel forever."""
+
+    @pytest.mark.parametrize('date', ['20260101', '20260105', None])  # Older, equal, unknown
+    @pytest.mark.parametrize('limits', [(1, 1), (3, 3), (1, 3), (3, 1), (2, 2, 2), (1, 2, 3)])
+    def test_video_that_every_cleanup_deletes_is_downloaded_once(self, library, limits, date):
+        FakeYoutubeDL.dates['shared00001'] = date
+        for n, limit in enumerate(limits):
+            channel = library.add_channel(f'C{n}', ['shared00001'], limit=limit)
+            for i in range(limit):  # Videos we keep, but YouTube no longer lists
+                library.add_download(channel, f'hidden{n}{i:04}', status='completed', upload_date='20260105')
+
+        for _ in range(6):
+            library.run()
+
+        # With an equal date it may stay, but then no other channel needs it
+        assert FakeYoutubeDL.downloaded == ['shared00001']
+
+    def test_larger_limit_still_gets_what_a_smaller_one_deleted(self, library):
+        videos = [f'video00000{i}' for i in range(5)]  # Newest first
+        FakeYoutubeDL.dates = {v: f'2026010{9 - i}' for i, v in enumerate(videos)}
+        small = library.add_channel('Small', videos[:4], limit=4)
+        large = library.add_channel('Large', limit=5)
+        FakeYoutubeDL.hosts[videos[4]] = channel_dir_name(large)
+        library.run()
+
+        small.limit = 2
+        library.db.commit()
+        library.listings.update(UCSmall=videos[:2], UCLarge=videos)
+        for _ in range(3):
+            library.run()
+
+        assert Counter(FakeYoutubeDL.downloaded) == {
+            videos[0]: 1, videos[1]: 1, videos[2]: 2, videos[3]: 2, videos[4]: 1}
+        assert library.kept() == set(videos)
+
+    @pytest.mark.parametrize('seed', range(60))
+    def test_unchanged_runs_settle(self, library, seed):
+        rng = random.Random(seed)
+        channels = [library.add_channel(f'C{n}', limit=rng.randint(1, 4)) for n in range(rng.choice([2, 3]))]
+        videos = []  # (video_id, sort position on YouTube, youtube IDs of the channels that list it)
+
+        def upload(count):
+            for _ in range(count):
+                video_id, day = f'video{len(videos):06}', rng.randint(1, 9)
+                FakeYoutubeDL.dates[video_id] = rng.choice([f'2026010{day}'] * 5 + [None])
+                listed_by = rng.sample(channels, rng.randint(1, len(channels)))
+                FakeYoutubeDL.hosts[video_id] = channel_dir_name(listed_by[0])
+                videos.append((video_id, day, {c.channel_id for c in listed_by}))
+
+        def publish(hidden):
+            for channel in channels:
+                visible = [v for v in videos if channel.channel_id in v[2] and v[0] not in hidden]
+                visible.sort(key=lambda v: v[1], reverse=True)
+                library.listings[channel.channel_id] = [v[0] for v in visible[:channel.limit]]
+
+        upload(12)
+        publish(hidden=())
+        library.run()
+
+        # Creators hide and upload videos, and the user changes limits
+        upload(3)
+        for channel in channels:
+            channel.limit = rng.randint(1, 4)
+        library.db.commit()
+        publish(hidden=rng.sample([v[0] for v in videos], 5))
+
+        FakeYoutubeDL.downloaded.clear()
+        for _ in range(3):
+            library.run()
+        settled = list(FakeYoutubeDL.downloaded)
+        for _ in range(3):
+            library.run()
+
+        assert FakeYoutubeDL.downloaded == settled
+        # A second download is only worth it if another channel then keeps the video
+        repeated = {v for v, count in Counter(settled).items() if count > 1}
+        assert max(Counter(settled).values(), default=0) <= 2
+        assert repeated <= library.kept()
 
 
 class TestInterruptedMove:
