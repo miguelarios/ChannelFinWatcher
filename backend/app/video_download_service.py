@@ -128,6 +128,10 @@ class VideoDownloadService:
                 'upload_date:(?s)(?P<meta_DATE_RELEASED>.+)',
                 'uploader:%(meta_ARTIST)s'
             ],
+            # Option names of the Python API, which differ from the CLI flags
+            # (yt-dlp silently ignores unknown names). Only fragmented (HLS/DASH)
+            # formats download in parallel; single-file HTTPS formats don't.
+            'concurrent_fragment_downloads': 4,
             # The API retries nothing by default (the CLI retries 10 times), and
             # by default skips a fragment it can't get. Without these, one failed
             # fragment leaves a hole in a video we then mark as completed.
@@ -206,20 +210,28 @@ class VideoDownloadService:
         """Seconds yt-dlp waits before retry number n (0-based) of one request."""
         return min(0.5 * 2 ** n, 2)
 
-    def _discard_partial_fragments(self, video_id: str) -> None:
+    def _discard_fragment_resume_state(self, video_id: str, include_finished: bool = False) -> None:
         """
-        Delete the half-finished fragmented download of this video from temp.
+        Make yt-dlp rebuild a half-finished fragmented download of this video.
 
-        Single-file partials (.part without a .ytdl file) stay: a later run can
-        continue them.
+        With parallel fragments, yt-dlp's worker threads advance the fragment
+        index while it is being saved to the .ytdl file. The saved index can be
+        too high, and resuming from it silently skips fragments. The partial
+        file goes first: yt-dlp would append to one that has no .ytdl file.
+        Single-file partials (no .ytdl) always resume correctly, so they stay.
+        Complete out-of-order fragments (.part-FragN) do too, but they are only
+        worth their disk space while another attempt follows in this run.
+
+        Args:
+            video_id: YouTube video ID
+            include_finished: Also delete the complete fragments
         """
-        temp = Path(self.temp_path)
-        for ytdl_file in temp.rglob(f"*[[]{video_id}]*.ytdl"):
-            # The .part goes first: yt-dlp would append to one that has no .ytdl
+        if include_finished:
+            for fragment in Path(self.temp_path).rglob(f"*[[]{video_id}]*.part-Frag*"):
+                fragment.unlink(missing_ok=True)
+        for ytdl_file in Path(self.temp_path).rglob(f"*[[]{video_id}]*.ytdl"):
             ytdl_file.with_suffix('.part').unlink(missing_ok=True)
             ytdl_file.unlink(missing_ok=True)
-        for fragment in temp.rglob(f"*[[]{video_id}]*.part-Frag*"):
-            fragment.unlink(missing_ok=True)
 
     def _filter_shorts(self, info, *, incomplete):
         """
@@ -1043,7 +1055,7 @@ class VideoDownloadService:
             # Out of attempts for this run: a video that never succeeds must not
             # leave up to its full size in the temp folder
             try:
-                self._discard_partial_fragments(video_id)
+                self._discard_fragment_resume_state(video_id, include_finished=True)
             except OSError as e:
                 logger.warning(f"Could not clean up temp fragments of video {video_id}: {e}")
 
@@ -1087,6 +1099,10 @@ class VideoDownloadService:
                 logger.info(f"Video {video_id} already downloaded successfully")
                 return True, None
             
+            # After a failure, fetch fragments one at a time: if parallel requests
+            # caused it (rate limiting), the retry must not repeat the mistake
+            is_retry = bool(existing_download and existing_download.status == 'failed')
+
             # Create or update download record
             if existing_download:
                 download = existing_download
@@ -1112,6 +1128,8 @@ class VideoDownloadService:
             # Apply the channel's quality preset (US-015); unknown presets
             # fall back to 'best' with a warning rather than failing
             opts['format'] = self.format_for_quality(channel.quality_preset)
+            if is_retry:
+                opts['concurrent_fragment_downloads'] = 1
             # Real-time progress reporting (US-010): register with the
             # progress store and stream yt-dlp progress into it
             download_progress_store.start(video_id, channel.id, channel.name, video_title)
@@ -1133,7 +1151,8 @@ class VideoDownloadService:
                 logger.debug(f"Using cookie file for download: {cookie_in_opts}")
 
             logger.info(f"Starting download: {video_title} ({video_id})")
-            
+            self._discard_fragment_resume_state(video_id)
+
             with yt_dlp.YoutubeDL(opts) as ydl:
                 # Download the video
                 ydl.download([video_url])
