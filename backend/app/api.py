@@ -1066,8 +1066,8 @@ async def trigger_channel_download(
     sequentially to avoid overwhelming system resources.
 
     BE-007: Coordinate Manual Trigger with Scheduler Lock
-    - If scheduler is running: Returns 202 Accepted and queues the request
-    - If scheduler is idle: Returns 200 OK and executes immediately
+    - If a scheduled or background download is running: Queues the request and returns at once
+    - If nothing is running: Returns 200 OK and executes immediately
 
     With background=true the response is sent before the download runs. Status
     is then "started" or "queued", and the result is the first record in
@@ -1103,14 +1103,13 @@ async def trigger_channel_download(
         Response:
         {
             "status": "queued",
-            "message": "Scheduled job in progress. Manual download queued.",
+            "message": "Waiting for other downloads to finish.",
             "position": 1,
             "success": null,
             "videos_downloaded": null
         }
     """
     from fastapi import Response
-    from app.manual_trigger_queue import add_to_queue
     from app import background_downloads
 
     # Find the channel
@@ -1134,32 +1133,16 @@ async def trigger_channel_download(
     if background:
         return background_downloads.start(db, channel_id, scheduler_running)
 
-    if scheduler_running:
-        # Scheduler is running - queue this manual request
+    if scheduler_running or background_downloads.pending_channel_ids():
+        # Another download is running - queue this manual request
         logger.info(
-            f"Scheduler is running, queueing manual download for channel {channel_id}"
+            f"Another download is running, queueing manual download for channel {channel_id}"
         )
 
-        try:
-            position = add_to_queue(db, channel_id)
-
-            # Return 202 Accepted with queue status
-            return DownloadTriggerResponse(
-                status="queued",
-                message="Scheduled job in progress. Manual download queued.",
-                position=position,
-                success=None,
-                videos_downloaded=None,
-                error_message=None,
-                download_history_id=None
-            )
-
-        except Exception as e:
-            logger.error(f"Failed to queue manual download for channel {channel_id}: {e}")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to queue download request: {str(e)}"
-            )
+        response = background_downloads.start(db, channel_id, scheduler_running)
+        response.status = "queued"
+        response.position = (response.position or 0) + 1  # 1-based here
+        return response
 
     # === IMMEDIATE EXECUTION (Scheduler not running) ===
     try:

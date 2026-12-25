@@ -16,7 +16,8 @@ from app import background_downloads
 from app.database import Base, get_db
 from app.models import ApplicationSettings, Channel, DownloadHistory
 from app.manual_trigger_queue import get_queue
-from app.scheduled_download_job import channel_download_job
+from app.scheduled_download_job import channel_download_job, scheduled_download_job
+from app.time_utils import utc_now
 from main import app
 
 SERVICE = "app.video_download_service.video_download_service.process_channel_downloads"
@@ -43,7 +44,7 @@ class FakeDownloads:
             self.running -= 1
         if self.error:
             raise self.error
-        db.add(DownloadHistory(channel_id=channel.id, status="completed", videos_downloaded=2))
+        db.add(DownloadHistory(channel_id=channel.id, status="completed", videos_downloaded=2, completed_at=utc_now()))
         db.commit()
         return True, 2, None
 
@@ -71,7 +72,9 @@ def env(tmp_path, monkeypatch):
         db.commit()
 
     monkeypatch.setattr(background_downloads, "SessionLocal", Session)
+    monkeypatch.setattr("app.scheduled_download_job.SessionLocal", Session)
     monkeypatch.setattr(background_downloads, "SCHEDULER_CHECK_SECONDS", 0.01)
+    monkeypatch.setattr(background_downloads, "JOB_CHECK_SECONDS", 0.01)
     app.dependency_overrides[get_db] = override_get_db
     fake = FakeDownloads()
     with patch(SERVICE, side_effect=fake):
@@ -231,7 +234,7 @@ def test_waits_while_a_scheduled_job_runs(env):
         assert fake.calls == []
         assert await pending(client) == [1, 2]
         with Session() as db:
-            assert get_queue(db) == []  # only one of the two queues may hold it
+            assert [entry["channel_id"] for entry in get_queue(db)] == [1, 2]  # survives a restart
         set_scheduler(Session, "false")
         await idle()
         assert fake.calls == [1, 2]
@@ -239,24 +242,140 @@ def test_waits_while_a_scheduled_job_runs(env):
     run(scenario)
 
 
-def test_scheduled_job_starting_second_is_not_skipped_and_adds_one_run(env):
-    """Existing overlap: a manual run does not hold back the schedule."""
+def queued(Session):
+    with Session() as db:
+        return [entry["channel_id"] for entry in get_queue(db)]
+
+
+def test_scheduled_job_starting_second_is_not_skipped_and_waits(env):
     Session, fake, _ = env
 
     async def scenario(client):
         for i in (1, 2):
             await post(client, i)
         await until(lambda: fake.calls)
-        with patch("app.scheduled_download_job.SessionLocal", Session):
-            job = asyncio.create_task(channel_download_job(3))
-            await until(lambda: 3 in fake.calls)
-            assert fake.max_running == 2
-            fake.release.set()
-            await job
+        job = asyncio.create_task(channel_download_job(3))
+        await asyncio.sleep(0.1)
+        assert fake.calls == [1]
+        fake.release.set()
+        await job
+        assert fake.calls == [1, 2, 3]
+        assert fake.max_running == 1
+
+    run(scenario)
+
+
+def job_blocked_in_first_channel(fake):
+    """Start the global job; the next call blocks again until released."""
+    job = asyncio.create_task(scheduled_download_job())
+    return job, until(lambda: fake.calls == [1])
+
+
+@pytest.mark.parametrize("query, answer", [("?background=true", None), ("", 1)])
+def test_click_during_scheduled_job_runs_after_the_current_channel(env, query, answer):
+    """Without waiting for all channels, once, and never next to the job."""
+    Session, fake, _ = env
+
+    async def scenario(client):
+        job, in_first_channel = job_blocked_in_first_channel(fake)
+        await in_first_channel
+        for _ in range(2):  # the second click must not add a run
+            data = (await post(client, 3, query)).json()
+            assert (data["status"], data["position"], data["success"]) == ("queued", answer, None)
+        assert (await post(client, 1, query)).json()["status"] == "queued"
+        fake.release.set()
+        await job
         await idle()
+        # 3 was due later in this job and is not downloaded again; 1 had begun
+        # before the click, so it runs once more
+        assert fake.calls == [1, 3, 1, 2]
+        assert fake.max_running == 1
+        assert queued(Session) == []
+
+    run(scenario)
+
+
+def test_default_request_is_queued_behind_a_background_download(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        await post(client, 1)
+        await until(lambda: fake.calls)
+        for channel_id, position in ((2, 2), (1, 1)):
+            data = (await post(client, channel_id, query="")).json()
+            assert (data["status"], data["position"]) == ("queued", position)
+        fake.release.set()
+        await idle()
+        assert fake.calls == [1, 2]
+        assert fake.max_running == 1
+
+    run(scenario)
+
+
+def test_failed_click_is_tried_again_by_the_job(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        job, in_first_channel = job_blocked_in_first_channel(fake)
+        await in_first_channel
+        await post(client, 3)
+        fake.error = RuntimeError("connection reset")
+        fake.release.set()
+        await until(lambda: 3 in fake.calls)
+        fake.error = None
+        await job
+        assert fake.calls.count(3) == 2
+
+    # Without the retry inside the job, because that waits 30 s
+    async def once(channel, db):
+        try:
+            return await asyncio.to_thread(fake, channel, db)
+        except RuntimeError as e:
+            return False, 0, str(e)
+    with patch("app.scheduled_download_job._process_channel_with_recovery", once):
+        run(scenario)
+
+
+def test_click_runs_between_per_channel_jobs_that_follow_each_other(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        async def jobs():
+            for i in (1, 2):
+                await channel_download_job(i)
+        task = asyncio.create_task(jobs())
+        await until(lambda: fake.calls)
+        await post(client, 3)
+        fake.release.set()
+        await task
         assert fake.calls == [1, 3, 2]
 
     run(scenario)
+
+
+def test_waiting_clicks_survive_a_restart(env):
+    """The running one is started over after a clean stop, but not after a crash."""
+    Session, fake, _ = env
+
+    async def before(client):
+        for i in (3, 2):
+            await post(client, i)
+        await until(lambda: fake.calls)
+        assert queued(Session) == [2]  # state after a crash; cannot loop on a channel that crashes the app
+
+    run(before)  # ends with the cancellation of the worker, like a shutdown
+    assert queued(Session) == [2, 3]
+    assert background_downloads.pending_channel_ids() == []
+    fake.release.set()
+
+    async def after(client):
+        background_downloads.resume()
+        assert await pending(client) == [2, 3]
+        await idle()
+
+    run(after)
+    assert fake.calls == [3, 2, 3]
+    assert queued(Session) == []
 
 
 def test_does_not_start_while_the_channel_is_being_deleted(env, monkeypatch):

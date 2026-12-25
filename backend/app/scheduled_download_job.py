@@ -91,6 +91,8 @@ async def scheduled_download_job():
         "total_videos_deleted": 0,
         "start_time": utc_now()
     }
+    # Import here to avoid circular dependency
+    from app.background_downloads import run_before_next_channel
 
     try:
         # Job-level overlap prevention
@@ -100,6 +102,7 @@ async def scheduled_download_job():
             # custom schedule_override run via their own per-channel jobs)
             channels = get_channels_for_global_run(db)
             downloaded_summary["total_channels"] = len(channels)
+            manually_done = set()
 
             if not channels:
                 logger.info("No enabled channels found for scheduled downloads")
@@ -112,6 +115,13 @@ async def scheduled_download_job():
                 channel_start_time = utc_now()
 
                 try:
+                    # Channels the user clicked on go first instead of after the whole job
+                    manually_done |= await run_before_next_channel()
+                    if channel.id in manually_done:
+                        logger.info(f"Channel '{channel.name}' was just downloaded manually, skipping")
+                        downloaded_summary["successful_channels"] += 1
+                        continue
+
                     logger.info(f"Processing channel: {channel.name} (ID: {channel.id})")
 
                     # Channel-level processing with error isolation
@@ -165,25 +175,6 @@ async def scheduled_download_job():
                 f"{downloaded_summary['total_videos']} total videos downloaded"
             )
 
-            # === BE-007: PROCESS MANUAL TRIGGER QUEUE ===
-            # Process any queued manual download requests after scheduled channels
-            logger.info("Checking for queued manual download requests")
-            try:
-                from app.manual_trigger_queue import process_queue
-
-                queue_successful, queue_failed = await process_queue(db)
-                if queue_successful > 0 or queue_failed > 0:
-                    logger.info(
-                        f"Processed manual trigger queue: {queue_successful} successful, {queue_failed} failed"
-                    )
-                    # Update summary to include queued requests
-                    downloaded_summary["manual_queue_successful"] = queue_successful
-                    downloaded_summary["manual_queue_failed"] = queue_failed
-
-            except Exception as e:
-                logger.error(f"Error processing manual trigger queue: {e}")
-                # Don't fail the entire job if queue processing fails
-
             # Update global job statistics
             _update_job_statistics(downloaded_summary, db)
 
@@ -225,6 +216,9 @@ async def channel_download_job(channel_id: int):
     Args:
         channel_id: Database ID of the channel to process
     """
+    # Import here to avoid circular dependency
+    from app.background_downloads import run_before_next_channel
+
     db = SessionLocal()
     try:
         channel = db.query(Channel).filter(Channel.id == channel_id).first()
@@ -241,6 +235,11 @@ async def channel_download_job(channel_id: int):
         # other. Custom schedules control *when* a channel runs, not parallelism
         # — sequential downloads are deliberate (one yt-dlp process at a time).
         with scheduler_lock(db, "scheduled_downloads"):
+            # Channels the user clicked on go first, also when many of these jobs follow each other
+            if channel_id in await run_before_next_channel():
+                logger.info(f"Channel '{channel.name}' was just downloaded manually, skipping")
+                return
+
             success, videos_downloaded, error_message = await _process_channel_with_recovery(channel, db)
 
             if success:

@@ -94,16 +94,18 @@ Protected by an application-level lock; returns **409** if a reindex is already
 running. → stats `{ found, missing, added, skipped, errors }`.
 
 ### `POST /api/v1/channels/{id}/download`
-Runs immediately when idle (**200**), or queues behind a running scheduled job
-(**202**, with queue `position`). 400 if the channel is disabled.
+Runs immediately when idle. During another download it is queued (`status`
+`queued`, with queue `position`) and the response is sent at once. It then runs
+as soon as a scheduled job is done with its current channel; the job goes on
+afterwards. 400 if the channel is disabled.
 
 By default the response is sent when the download is finished. With the query
 parameter `background=true` it is sent at once, with `status` `started` or
-`queued` (one manual download runs at a time, after a running scheduled job).
+`queued` (one download runs at a time). Queued requests survive a restart.
 While it waits or runs, the channel is listed in `manual_pending` of
 `GET /downloads/active`. The result is then the newest `download-history` record
 with an `id` above `last_history_id`. If there is none, or it is still `running`,
-the app was restarted and the request is lost.
+the app crashed during this download and the request is lost.
 
 ---
 
