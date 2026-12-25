@@ -82,9 +82,12 @@ COPY --from=frontend-builder --chown=appuser:appuser /app/frontend/node_modules 
 COPY --from=frontend-builder --chown=appuser:appuser /app/frontend/package*.json ./frontend/
 COPY --from=frontend-builder --chown=appuser:appuser /app/frontend/next.config.js ./frontend/
 
-# Create data directories with proper permissions
+# Create data directories with proper permissions. The frontend files keep this
+# owner under any PUID (see docker/entrypoint.sh), so they must be readable by
+# everyone, even when built from a checkout made with a strict umask.
 RUN mkdir -p /app/data /app/media /app/temp && \
-    chown -R appuser:appuser /app
+    chown -R appuser:appuser /app && \
+    chmod a+r /app/frontend/*.js*
 
 # Copy supervisor configuration
 COPY --chown=appuser:appuser docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
