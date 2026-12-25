@@ -7,6 +7,8 @@ yt-dlp itself is replaced.
 import asyncio
 import json
 import shutil
+from collections import namedtuple
+from unittest.mock import patch
 
 import pytest
 
@@ -15,6 +17,10 @@ from app.config import get_settings
 from app.models import Channel, Download, DownloadHistory
 from app.scheduled_download_job import cleanup_old_videos
 from app.video_download_service import VideoDownloadService
+
+
+GB = 1024 ** 3
+DiskUsage = namedtuple("DiskUsage", "total used free")
 
 
 class FakeYouTube:
@@ -26,6 +32,7 @@ class FakeYouTube:
         self.dates = {}      # Video id -> upload date (or None)
         self.broken = set()  # Videos whose download fails
         self.fetched = []    # Every video yt-dlp was asked for
+        self.disk = DiskUsage(1000 * GB, 0, 1000 * GB)  # Or an exception
         youtube = self
 
         class YoutubeDL:
@@ -49,6 +56,7 @@ class FakeYouTube:
                     (folder / f"T [{video_id}].info.json").write_text(json.dumps(info))
 
         monkeypatch.setattr("yt_dlp.YoutubeDL", YoutubeDL)
+        self.disk_usage = patch("app.video_download_service.shutil.disk_usage", side_effect=lambda path: self.read_disk())
         self.service = VideoDownloadService()
         self.service.media_path = str(self.media)
         self.service._wait_for_info_json_ready = lambda path: True
@@ -57,6 +65,11 @@ class FakeYouTube:
         self.channel = Channel(url="u", channel_id="UC1", name="C", limit=10, directory_path=str(self.media / "C [UC1]"))
         db.add(self.channel)
         db.commit()
+
+    def read_disk(self):
+        if isinstance(self.disk, Exception):
+            raise self.disk
+        return self.disk
 
     def folder(self, video_id):
         return self.media / "C [UC1]" / "2026" / video_id
@@ -75,7 +88,8 @@ class FakeYouTube:
     def run(self):
         """Run the channel once. Returns (fetched, reported as downloaded, skipped, files on disk)."""
         before = len(self.fetched)
-        success, count, _ = self.service.process_channel_downloads(self.channel, self.db)
+        with self.disk_usage:
+            success, count, _ = self.service.process_channel_downloads(self.channel, self.db)
         assert success
         asyncio.run(cleanup_old_videos(self.channel, self.db))
         run = self.db.query(DownloadHistory).order_by(DownloadHistory.id.desc()).first()
@@ -217,3 +231,73 @@ def test_new_video_that_failed_is_retried_in_a_full_channel(youtube):
     youtube.broken.clear()
     assert youtube.run() == (1, 1, 9, 10)
     assert youtube.folder(youtube.listed[0]).exists()
+
+
+def lower_and_raise_limit(youtube, low, high):
+    youtube.set_limit(low)
+    youtube.run()
+    youtube.set_limit(high)
+    youtube.fetched.clear()
+
+
+def test_new_videos_come_before_deleted_ones(youtube):
+    youtube.publish(*days(12))
+    youtube.run()
+    youtube.publish("20260201")
+    failed = youtube.listed[0]
+    youtube.broken.add(failed)
+    youtube.run()
+    lower_and_raise_limit(youtube, 3, 10)
+    youtube.broken.clear()
+    # A video that YouTube lists last, but that the app has never seen
+    youtube.dates["unseen00000"] = "20260104"
+    youtube.listed.insert(9, "unseen00000")
+
+    youtube.run()
+    assert youtube.fetched[:2] == [failed, "unseen00000"]
+    assert len(youtube.fetched) == 7
+
+
+def test_deleted_videos_come_back_in_portions(youtube):
+    youtube.set_limit(28)
+    youtube.publish(*days(28))
+    youtube.run()
+    lower_and_raise_limit(youtube, 3, 28)
+
+    assert youtube.run() == (10, 10, 18, 13)
+    assert youtube.fetched == youtube.listed[3:13]  # Newest first
+    youtube.publish("20260201")                     # New videos do not count
+    youtube.set_limit(29)
+    assert youtube.run() == (11, 11, 18, 24)
+    assert youtube.fetched[10] == youtube.listed[0]
+    assert youtube.run() == (5, 5, 24, 29)
+    assert youtube.run() == (0, 0, 29, 29)
+
+
+def test_deleted_videos_stay_away_while_space_is_short(youtube, caplog):
+    youtube.publish(*days(12))
+    youtube.run()
+    lower_and_raise_limit(youtube, 3, 10)
+    youtube.publish("20260201")
+
+    youtube.disk = DiskUsage(1000 * GB, 991 * GB, 9 * GB)
+    assert youtube.run() == (1, 1, 9, 4)  # The new video still comes
+    assert "Not downloading 6 deleted video(s) of 'C' again: the media volume is short of space" in caplog.text
+
+    # Room for the reserve, but not for this video as well
+    youtube.db.query(Download).update({Download.file_size: 2 * GB})
+    youtube.db.commit()
+    youtube.disk = DiskUsage(1000 * GB, 987 * GB, 13 * GB)
+    assert youtube.run() == (0, 0, 10, 4)
+
+    youtube.disk = DiskUsage(1000 * GB, 985 * GB, 15 * GB)
+    assert youtube.run() == (6, 6, 4, 10)
+
+
+@pytest.mark.parametrize("disk", [OSError("not supported"), DiskUsage(0, 0, 0)], ids=["error", "no-sizes"])
+def test_unknown_free_space_does_not_block_downloads(youtube, disk):
+    youtube.publish(*days(12))
+    youtube.run()
+    lower_and_raise_limit(youtube, 3, 10)
+    youtube.disk = disk
+    assert youtube.run() == (7, 7, 3, 10)

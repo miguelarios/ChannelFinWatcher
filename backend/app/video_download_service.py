@@ -3,6 +3,7 @@ import os
 import logging
 import json
 import time
+import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
@@ -73,6 +74,16 @@ class VideoDownloadService:
     WITHIN_RUN_RETRIES = 2
     RETRY_BACKOFF_SECONDS = 10
     MAX_AUTO_RETRIES = 5
+
+    # Limits for downloading deleted videos again. New videos are not affected.
+    # - Per channel and run: raising a limit can bring back up to 100 videos at
+    #   once, and the channels after this one have to wait for them. 10 is the
+    #   default video limit, so the usual case is still done in one run.
+    # - Free space to keep on the media volume: enough for the new videos of a
+    #   few runs. A fixed size, because on a large disk that is 95% full, as is
+    #   common on a NAS, there is still plenty of room.
+    MAX_REDOWNLOADS_PER_RUN = 10
+    REDOWNLOAD_MIN_FREE_BYTES = 10 * 1024 ** 3
 
     def __init__(self):
         """
@@ -381,6 +392,24 @@ class VideoDownloadService:
                 (Download.upload_date >= download.upload_date) | Download.upload_date.is_(None)
             )
         return kept.count() >= channel.limit
+
+    def _has_space_to_redownload(self, download: Optional[Download]) -> bool:
+        """
+        Whether the media volume keeps its reserve if this video is downloaded again.
+
+        The video counts twice, because merging needs room for a second copy. If
+        the free space is unknown, the answer is yes: a failing check must not
+        block downloads.
+        """
+        try:
+            usage = shutil.disk_usage(self.media_path)
+        except OSError as e:
+            logger.warning(f"Could not read free space of {self.media_path}: {e}")
+            return True
+        if not usage.total:  # Some network mounts report no sizes at all
+            return True
+        size = (download.file_size if download else None) or 0
+        return usage.free >= self.REDOWNLOAD_MIN_FREE_BYTES + 2 * size
 
     def _relink_file_on_disk(self, download: Download, channel: Channel, db: Session) -> bool:
         """
@@ -1401,6 +1430,14 @@ class VideoDownloadService:
             downloaded_count = 0
             skipped_count = len(existing_videos)  # Already counted existing videos
 
+            # Videos we had before come last, so they never delay a new one
+            redownload_ids = {row.video_id for row in db.query(Download.video_id).filter(
+                Download.video_id.in_([video['id'] for video in new_videos]),
+                (Download.status == 'completed') | Download.completed_at.isnot(None) | Download.deleted_at.isnot(None)
+            ).all()}
+            new_videos.sort(key=lambda video: video['id'] in redownload_ids)
+            redownload_count = 0
+
             logger.info(f"Processing {len(new_videos)} new video(s) for download")
 
             # Download only NEW videos (already filtered above)
@@ -1415,6 +1452,21 @@ class VideoDownloadService:
                     skipped_count += 1
                     logger.info(f"  ⏭️  Video {idx}/{len(new_videos)}: SKIPPED (beyond the channel limit) - {video_title_short}")
                     continue
+
+                if video_info['id'] in redownload_ids:
+                    remaining = len(new_videos) - idx + 1  # Only videos we had before are left
+                    if redownload_count >= self.MAX_REDOWNLOADS_PER_RUN:
+                        logger.info(f"Leaving {remaining} deleted video(s) of '{channel.name}' for the next run")
+                        skipped_count += remaining
+                        break
+                    if not self._has_space_to_redownload(existing_download):
+                        logger.warning(
+                            f"Not downloading {remaining} deleted video(s) of '{channel.name}' again: "
+                            f"the media volume is short of space"
+                        )
+                        skipped_count += remaining
+                        break
+                    redownload_count += 1
 
                 # Download the video (with within-run retry for transient errors)
                 logger.info(f"  ⬇️  Video {idx}/{len(new_videos)}: DOWNLOADING - {video_title_short}")
