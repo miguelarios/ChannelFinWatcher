@@ -2,7 +2,6 @@
 import os
 import re
 import logging
-import shutil
 from typing import Dict, Optional, Tuple, List
 from pathlib import Path
 from sqlalchemy.orm import Session
@@ -71,7 +70,9 @@ class MetadataService:
                 db.commit()
                 return False, errors
             
-            rollback_actions.append(('remove_directory', directory_path))
+            # A folder with content is from an earlier time this channel was added
+            if not os.listdir(directory_path):
+                rollback_actions.append(('remove_directory', directory_path))
             
             # Step 2: Extract and save metadata
             metadata_success, metadata, metadata_error = youtube_service.extract_channel_metadata_full(url, directory_path)
@@ -282,7 +283,10 @@ class MetadataService:
         for action_type, path in reversed(rollback_actions):  # Reverse order for proper cleanup
             try:
                 if action_type == 'remove_directory' and os.path.exists(path):
-                    shutil.rmtree(path)
+                    # Not recursive: a download can have put videos into subfolders meanwhile
+                    for name in os.listdir(path):
+                        os.remove(os.path.join(path, name))
+                    os.rmdir(path)
                     logger.info(f"Rolled back directory creation: {path}")
                 elif action_type == 'remove_file' and os.path.exists(path):
                     os.remove(path)
