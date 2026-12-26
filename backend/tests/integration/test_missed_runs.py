@@ -16,7 +16,9 @@ from app.database import Base
 from app.models import ApplicationSettings, Channel
 
 MAIN = "main_download_job"
-CRON = "0 6 * * *"
+# Half a day away, so that no regular run comes due while a test runs
+HOUR = (datetime.now(timezone.utc).hour + 12) % 24
+CRON = f"0 {HOUR} * * *"
 
 
 @pytest.fixture
@@ -98,7 +100,7 @@ def test_missed_run_is_made_up_for_once(app_state, runs, off_for):
 
     due = life()
     assert runs == [MAIN]
-    assert (due[MAIN].hour, due[MAIN].minute) == (6, 0)  # back on the normal schedule
+    assert (due[MAIN].hour, due[MAIN].minute) == (HOUR, 0)  # back on the normal schedule
 
     life()
     life()
@@ -124,7 +126,7 @@ def test_catch_up_survives_restarts_before_it_started(app_state, runs, monkeypat
     assert runs == [MAIN]
 
 
-@pytest.mark.parametrize("key, value", [("cron_schedule", "0 4 * * *"), ("scheduler_enabled", "false")])
+@pytest.mark.parametrize("key, value", [("cron_schedule", f"0 {(HOUR + 2) % 24} * * *"), ("scheduler_enabled", "false")])
 def test_no_catch_up_after_a_change(app_state, runs, key, value):
     life(0.1)
     set_due(MAIN, ago(hours=3))
@@ -159,7 +161,7 @@ def test_missed_channel_jobs_start_one_after_the_other(app_state, runs):
     due = life(0.05)
     times = [due[f"channel_download_job_{i}"] for i in (2, 1)]  # longest overdue first
     assert times[1] - times[0] >= timedelta(seconds=0.2)
-    assert due["channel_download_job_4"].hour == 6
+    assert due["channel_download_job_4"].hour == HOUR
     life(1)
     assert runs == [2, 1]
 
@@ -183,4 +185,4 @@ def test_run_missed_while_suspended(app_state, runs, monkeypatch):
 
     due = life(1, suspend)
     assert runs == [MAIN]
-    assert (due[MAIN].hour, due[MAIN].minute) == (6, 0)
+    assert (due[MAIN].hour, due[MAIN].minute) == (HOUR, 0)
