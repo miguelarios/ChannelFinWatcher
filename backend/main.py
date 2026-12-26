@@ -22,7 +22,7 @@ from fastapi import FastAPI, Depends
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db, SessionLocal
+from app.database import close_database, get_db, open_database, SessionLocal
 from app.utils import (
     ensure_directories,
     get_directory_info,
@@ -97,6 +97,9 @@ async def lifespan(app: FastAPI):
         # Ensure directories exist
         ensure_directories()
         logger.info("Directory structure verified")
+
+        # Before the migrations, which open the database as well
+        open_database()
 
         # Run pending database migrations automatically
         # This ensures schema changes from Alembic migrations are applied
@@ -176,6 +179,7 @@ async def lifespan(app: FastAPI):
         logger.info("Scheduler service stopped successfully")
     except Exception as e:
         logger.error(f"Error during scheduler shutdown: {e}")
+    close_database()
 
 
 # Create FastAPI app with lifespan management and comprehensive OpenAPI documentation

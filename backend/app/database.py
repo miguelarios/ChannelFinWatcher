@@ -1,9 +1,24 @@
 """Database configuration and session management."""
-from sqlalchemy import create_engine
+import logging
+import os
+import sqlite3
+import subprocess
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker
 from app.config import get_settings
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
+
+# File systems (as named by `stat -f`) on which SQLite's write-ahead log is safe. It
+# needs memory shared by all users of the file, which network shares do not have. FUSE
+# (Unraid's /mnt/user, Docker Desktop folders) is left out as well: the same file can
+# be reachable by a second path that does not share it.
+WAL_FILESYSTEMS = {"ext2/ext3", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "overlayfs", "tmpfs"}
+
+# Held open while the app uses a write-ahead log. Without it, SQLite would merge and
+# delete the log whenever the last session closes, and wait for the disk to do so.
+_wal_connection = None
 
 # Create SQLAlchemy engine
 # timeout: how long a connection waits on a locked database before raising
@@ -36,3 +51,68 @@ def get_db():
 def create_tables():
     """Create all database tables."""
     Base.metadata.create_all(bind=engine)
+
+
+def _commit_without_waiting(connection, _record):
+    """Set up a new connection. This is only safe with a write-ahead log."""
+    connection.execute("PRAGMA synchronous=NORMAL")
+
+
+def _supports_wal(path: str) -> bool:
+    """Tell whether a write-ahead log is safe where the database is stored."""
+    try:
+        filesystem = subprocess.run(
+            ["stat", "-f", "-c", "%T", os.path.dirname(path)],
+            capture_output=True, text=True, timeout=10, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # The log of a database mounted as a single file would stay in the container
+    return filesystem in WAL_FILESYSTEMS and not os.path.ismount(path)
+
+
+def open_database():
+    """
+    Use a write-ahead log (WAL) for the database, if that is safe where it is stored.
+
+    SQLite's default journal waits for the disk about four times per commit. That takes
+    over 100 ms on a hard disk or SD card, much longer while a video is written to it,
+    and freezes the app when it happens on the event loop. With a WAL, commits do not
+    wait. A power cut can undo the last ones, but cannot damage the database.
+
+    Elsewhere the default stays. The mode is stored in the database file, so one that
+    was moved from a place with a WAL is changed back.
+    """
+    global _wal_connection
+    if engine.url.get_backend_name() != "sqlite" or engine.url.database in (None, "", ":memory:"):
+        return
+
+    path = os.path.realpath(engine.url.database)
+    use_wal = _supports_wal(path)
+    connection = None
+    try:
+        connection = sqlite3.connect(path, timeout=1, check_same_thread=False)
+        if not use_wal:
+            # Makes an existing WAL readable without shared memory
+            connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+        mode = connection.execute(f"PRAGMA journal_mode={'WAL' if use_wal else 'DELETE'}").fetchone()[0]
+        logger.info(f"Database journal mode: {mode}")
+        if use_wal and mode == "wal":
+            # Only a connection that has read something counts as a user of the log
+            connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            _wal_connection = connection
+            event.listen(engine, "connect", _commit_without_waiting)
+            return
+    except sqlite3.Error as e:
+        logger.warning(f"Could not set the database journal mode, leaving it as it is: {e}")
+    if connection:
+        connection.close()
+
+
+def close_database():
+    """Merge the write-ahead log, so that a stopped app leaves a single database file."""
+    global _wal_connection
+    if _wal_connection:
+        engine.dispose()
+        _wal_connection.close()
+        _wal_connection = None
