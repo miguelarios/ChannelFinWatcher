@@ -28,12 +28,15 @@ Usage:
         await scheduler_service.shutdown()
 """
 
+import asyncio
 import logging
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.executors.asyncio import AsyncIOExecutor
-from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
+from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR, EVENT_JOB_MISSED
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy.orm import Session
 
@@ -44,6 +47,13 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+# A missed run is made up for this long after startup or wake-up, so that the app
+# is up and the network is back. Several missed jobs follow each other.
+CATCH_UP_DELAY = timedelta(seconds=60)
+CATCH_UP_SPACING = timedelta(seconds=10)
+
+CLOCK_CHECK_SECONDS = 60
 
 
 class SchedulerService:
@@ -106,6 +116,10 @@ class SchedulerService:
         # Add event listeners for monitoring
         self.scheduler.add_listener(self._job_executed, EVENT_JOB_EXECUTED)
         self.scheduler.add_listener(self._job_error, EVENT_JOB_ERROR)
+        self.scheduler.add_listener(self._job_missed, EVENT_JOB_MISSED)
+
+        self._last_catch_up = datetime.min.replace(tzinfo=timezone.utc)
+        self._clock_timer: Optional[asyncio.TimerHandle] = None
 
         logger.info("SchedulerService initialized with SQLite persistence")
 
@@ -116,7 +130,8 @@ class SchedulerService:
         1. Clear any stale locks from previous crashes
         2. Start the APScheduler
         3. Load cron schedule from database
-        4. Log recovered jobs for monitoring
+        4. Make up for runs that were due while the app was not running
+        5. Log recovered jobs for monitoring
 
         Raises:
             Exception: If scheduler fails to start
@@ -134,11 +149,20 @@ class SchedulerService:
             # Start the scheduler
             self.scheduler.start()
 
+            # Before the jobs are replaced below, which forgets their due time
+            missed_jobs = self._find_missed_jobs()
+
             # Load and configure cron schedule from database
             await self._load_cron_schedule()
 
             # Reconcile per-channel schedule overrides (US-016)
             self.sync_all_channel_schedules()
+
+            for job_id, schedule in missed_jobs:
+                job = self.scheduler.get_job(job_id)
+                if job and self._schedule_of(job) == schedule:
+                    self._catch_up(job)
+            self._watch_clock()
 
             # Log recovered jobs
             jobs = self.scheduler.get_jobs()
@@ -161,11 +185,83 @@ class SchedulerService:
         Waits for currently running jobs to complete before shutting down.
         This ensures no jobs are interrupted during application shutdown.
         """
+        if self._clock_timer:
+            self._clock_timer.cancel()
         try:
             self.scheduler.shutdown(wait=True)
             logger.info("Scheduler shutdown completed")
         except Exception as e:
             logger.error(f"Error during scheduler shutdown: {e}")
+
+    @staticmethod
+    def _schedule_of(job) -> tuple:
+        """Return a comparable form of a job's cron schedule (triggers have no equality)."""
+        return str(job.trigger), str(job.trigger.timezone)
+
+    def _find_missed_jobs(self) -> List[tuple]:
+        """
+        Find the persisted jobs whose run was due while the app was not running.
+
+        The due time in the job store is the proof: it is moved on as soon as a run
+        starts, and set anew when a schedule is created or changed. So a restart, a
+        run that crashed the app or a fresh install never look like a missed run.
+
+        Returns:
+            (job id, schedule) of each missed job, the longest overdue first
+        """
+        now = datetime.now(timezone.utc)
+        return [
+            (job.id, self._schedule_of(job))
+            for job in self.scheduler.get_jobs()  # sorted by due time
+            # Cron runs are due on a full minute. Another time is a catch-up run
+            # that was planned before a restart and has not started yet.
+            if job.next_run_time and (
+                job.next_run_time < now or job.next_run_time.second or job.next_run_time.microsecond
+            )
+        ]
+
+    def _catch_up(self, job):
+        """
+        Plan one run of a job shortly from now, for all the runs it missed.
+
+        It is planned as the job's next due time, so it survives another restart,
+        and the job follows its normal schedule once it has started.
+        """
+        if not self._is_enabled():
+            return
+
+        run_at = max(datetime.now(timezone.utc) + CATCH_UP_DELAY, self._last_catch_up + CATCH_UP_SPACING)
+        if not job.next_run_time or job.next_run_time <= run_at:
+            return  # the next regular run comes first
+
+        self.scheduler.modify_job(job.id, next_run_time=run_at)
+        self._last_catch_up = run_at
+        logger.info(f"Job '{job.id}' missed its last run, making up for it at {run_at}")
+
+    def _is_enabled(self) -> bool:
+        """Return the master switch for automatic downloads."""
+        with SessionLocal() as db:
+            setting = db.query(ApplicationSettings).filter(
+                ApplicationSettings.key == "scheduler_enabled"
+            ).first()
+            return bool(setting and setting.value == "true")
+
+    def _watch_clock(self, expected_time: Optional[float] = None):
+        """
+        Make the scheduler look at its jobs again after the clock jumped.
+
+        APScheduler sleeps until the next due time on a timer that stands still while
+        the system is suspended. After waking up it would be late by the time slept.
+
+        Args:
+            expected_time: What the clock shows now unless it jumped (None to begin)
+        """
+        if expected_time and abs(time.time() - expected_time) > 5:
+            logger.info("The system was suspended or its clock was changed, checking for due jobs")
+            self.scheduler.wakeup()
+        self._clock_timer = asyncio.get_running_loop().call_later(
+            CLOCK_CHECK_SECONDS, self._watch_clock, time.time() + CLOCK_CHECK_SECONDS
+        )
 
     async def _load_cron_schedule(self):
         """Load cron schedule from database and configure main download job.
@@ -381,6 +477,18 @@ class SchedulerService:
             event: APScheduler job error event
         """
         logger.error(f"Job '{event.job_id}' failed: {event.exception}")
+
+    def _job_missed(self, event):
+        """Make up for a run that was more than misfire_grace_time late.
+
+        This happens when the system was suspended at the due time.
+
+        Args:
+            event: APScheduler job execution event
+        """
+        job = self.scheduler.get_job(event.job_id)
+        if job:
+            self._catch_up(job)
 
 
 # Global scheduler instance
