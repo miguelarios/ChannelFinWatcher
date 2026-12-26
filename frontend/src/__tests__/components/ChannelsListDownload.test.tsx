@@ -74,8 +74,11 @@ describe('ChannelsList background download', () => {
     expect(urls('background=true')).toEqual(['/api/v1/channels/1/download?background=true'])
     expect(screen.getByRole('status')).toHaveTextContent('Download started for Channel 1')
 
+    // Quick at first, then every 3 seconds
+    await advance(10000)
+    expect(urls('downloads/active')).toHaveLength(10)
     await advance(6000)
-    expect(urls('downloads/active')).toHaveLength(2)
+    expect(urls('downloads/active')).toHaveLength(12)
     expect(urls('download-history')).toHaveLength(0)
 
     // Cannot be started again meanwhile
@@ -118,6 +121,14 @@ describe('ChannelsList background download', () => {
     expect(screen.getByText('Download failed for Channel 2: Channel is private')).toBeInTheDocument()
   })
 
+  it('shows a quick result after a second', async () => {
+    renderList()
+    history[1] = () => json([{ id: 8, status: 'completed', videos_downloaded: 0 }])
+    await clickDownload(0)
+    await advance(1000)
+    expect(screen.getByText('No new videos to download for Channel 1')).toBeInTheDocument()
+  })
+
   it('polls several channels over one connection and reports all results', async () => {
     renderList()
     history = {
@@ -156,7 +167,7 @@ describe('ChannelsList background download', () => {
     await advance(120000)
     expect(screen.getByRole('alert')).toHaveTextContent('Lost connection to the server')
     await advance(60000)
-    expect(urls('downloads/active')).toHaveLength(40)
+    expect(urls('downloads/active')).toHaveLength(46)
   })
 
   it('stops on unmount', async () => {

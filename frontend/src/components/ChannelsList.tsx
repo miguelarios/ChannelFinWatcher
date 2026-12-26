@@ -53,9 +53,12 @@ export interface Channel {
 }
 
 // How often to ask for the result of background downloads, and after how many
-// polls in a row without an answer to stop (2 minutes: survives a restart)
+// polls in a row without an answer to stop (2 minutes: survives a restart).
+// The first polls are quicker, because "nothing new" is known within seconds.
 const DOWNLOAD_POLL_INTERVAL_MS = 3000
-const DOWNLOAD_POLL_MAX_FAILURES = 40
+const DOWNLOAD_FIRST_POLLS_INTERVAL_MS = 1000
+const DOWNLOAD_FIRST_POLLS = 10
+const DOWNLOAD_POLL_MAX_FAILURES = 46
 
 interface PendingDownload {
   name: string
@@ -150,6 +153,10 @@ export function ChannelsList({
 
     const controller = new AbortController()
     let failedPolls = 0
+    let polls = 0
+
+    const nextDelay = () =>
+      ++polls <= DOWNLOAD_FIRST_POLLS ? DOWNLOAD_FIRST_POLLS_INTERVAL_MS : DOWNLOAD_POLL_INTERVAL_MS
 
     const getJson = async (url: string) => {
       const response = await fetch(url, { signal: controller.signal })
@@ -192,7 +199,7 @@ export function ChannelsList({
           showDownloadMessages([], ['Lost connection to the server. Reload the page to see the download status'])
           setPendingDownloads({})
         } else {
-          timer = setTimeout(poll, DOWNLOAD_POLL_INTERVAL_MS)
+          timer = setTimeout(poll, nextDelay())
         }
         return
       }
@@ -202,11 +209,11 @@ export function ChannelsList({
       if (Object.keys(remaining).length < Object.keys(pendingDownloads).length) {
         setPendingDownloads(remaining) // re-runs this effect for the others
       } else {
-        timer = setTimeout(poll, DOWNLOAD_POLL_INTERVAL_MS)
+        timer = setTimeout(poll, nextDelay())
       }
     }
 
-    let timer = setTimeout(poll, DOWNLOAD_POLL_INTERVAL_MS)
+    let timer = setTimeout(poll, nextDelay())
     return () => {
       controller.abort()
       clearTimeout(timer)
