@@ -100,6 +100,8 @@ def open_database():
         mode = connection.execute(f"PRAGMA journal_mode={'WAL' if use_wal else 'DELETE'}").fetchone()[0]
         logger.info(f"Database journal mode: {mode}")
         if use_wal and mode == "wal":
+            # Only a connection that has read something counts as a user of the log
+            connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
             _wal_connection = connection
             return
     except sqlite3.Error as e:
