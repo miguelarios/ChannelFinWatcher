@@ -1133,7 +1133,7 @@ async def trigger_channel_download(
     if background:
         return background_downloads.start(db, channel_id, scheduler_running)
 
-    if scheduler_running or background_downloads.pending_channel_ids():
+    if scheduler_running or background_downloads.pending_channel_ids() or background_downloads.is_downloading():
         # Another download is running - queue this manual request
         logger.info(
             f"Another download is running, queueing manual download for channel {channel_id}"
@@ -1148,9 +1148,7 @@ async def trigger_channel_download(
     try:
         # Process channel downloads in a worker thread — this is minutes of
         # blocking yt-dlp work that must not stall the event loop
-        success, videos_downloaded, error_message = await asyncio.to_thread(
-            video_download_service.process_channel_downloads, channel, db
-        )
+        success, videos_downloaded, error_message = await background_downloads.download(channel, db)
 
         # === AUTOMATIC VIDEO CLEANUP ===
         # Clean up old videos if channel exceeds configured limit

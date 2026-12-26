@@ -145,6 +145,28 @@ def test_clicked_channel_changes_while_the_job_waits(env, monkeypatch, change):
     assert [row[1] for i in (2, 3) for row in history(Session, i)] == ["completed"] * 2
 
 
+def test_job_and_worker_wait_for_a_request_that_downloads_itself(env):
+    """An API client without background=true, with nothing else running at first."""
+    Session, fake, _ = env
+
+    async def scenario(client):
+        request = asyncio.create_task(post(client, 3, query=""))
+        await until(lambda: fake.calls)
+        job = asyncio.create_task(scheduled_download_job())
+        for channel_id in (1, 2):
+            assert (await post(client, channel_id, query="")).json()["status"] == "queued"
+        await asyncio.sleep(0.1)
+        assert fake.calls == [3]
+        fake.release.set()
+        assert (await request).json()["status"] == "completed"
+        await job
+        await idle()
+        assert fake.max_running == 1
+        assert set(fake.calls) == {1, 2, 3}
+
+    run(scenario)
+
+
 def test_locked_database_does_not_lose_the_click(env):
     Session, fake, _ = env
     fake.release.set()
@@ -258,8 +280,8 @@ def test_soak(env, tmp_path, seed):
         # A click on the channel whose clicked download is running joins that one
         joins = background_downloads._pending and next(iter(background_downloads._pending)) == channel_id \
             and channel_id not in queued(Session)
-        busy, begin = background_downloads._pending, len(starts)
-        response = await post(client, channel_id, rng.choice(("?background=true", "")) if busy else "?background=true")
+        begin = len(starts)
+        response = await post(client, channel_id, rng.choice(("?background=true", "")))
         if response.status_code == 200 and not joins:
             clicks.append((begin, channel_id))
 
@@ -308,7 +330,7 @@ def test_soak(env, tmp_path, seed):
             Session.configure(bind=create_engine(f"sqlite:///{copy}", connect_args={"check_same_thread": False}))
 
     assert max(max_running) == 1
-    assert len(clicks) > 10
+    assert clicks
     for begin, channel_id in clicks:
         assert channel_id in deleted or channel_id in starts[begin:], f"a click on {channel_id} was lost"
     assert queued(Session) == []

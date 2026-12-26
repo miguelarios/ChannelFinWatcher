@@ -254,12 +254,13 @@ def test_scheduled_job_starting_second_is_not_skipped_and_waits(env):
         for i in (1, 2):
             await post(client, i)
         await until(lambda: fake.calls)
-        job = asyncio.create_task(channel_download_job(3))
+        job = asyncio.create_task(scheduled_download_job())
         await asyncio.sleep(0.1)
         assert fake.calls == [1]
         fake.release.set()
         await job
-        assert fake.calls == [1, 2, 3]
+        # 1 may have looked for videos long before the job was due, 2 has not
+        assert fake.calls == [1, 2, 1, 3]
         assert fake.max_running == 1
 
     run(scenario)

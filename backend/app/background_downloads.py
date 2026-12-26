@@ -42,10 +42,10 @@ _go_first: Set[int] = set()
 # The worker is past its wait for the scheduled job, so it may be downloading
 _downloading = False
 
-# The running download itself: its thread goes on if the worker is cancelled
+# The running manual download itself: its thread goes on if the worker is cancelled
 _transfer: Optional[asyncio.Task] = None
 
-# Channels downloaded successfully since a scheduled job last asked
+# Channels downloaded successfully while a scheduled job let them go first
 _downloaded: Set[int] = set()
 
 # Lock held while a channel's files are being removed, in versions where the
@@ -59,6 +59,28 @@ _pending: Dict[int, Optional[int]] = {}
 
 # Module-level reference: the event loop only keeps weak references to tasks
 _worker: Optional[asyncio.Task] = None
+
+
+def is_downloading() -> bool:
+    """Whether a manual download is running, started here or by a waiting request."""
+    return _transfer is not None and not _transfer.done()
+
+
+async def download(channel: Channel, db: Session):
+    """
+    Download one channel in a thread, visible to the worker and to scheduled jobs.
+
+    Only call it when nothing else is downloading. The thread cannot be stopped,
+    so it stays visible until it ends, also when the caller is cancelled.
+
+    Returns:
+        Tuple of (success, videos_downloaded, error_message)
+    """
+    global _transfer
+    _transfer = asyncio.create_task(asyncio.to_thread(
+        video_download_service.process_channel_downloads, channel, db
+    ))
+    return await asyncio.shield(_transfer)
 
 
 def latest_history_id(db: Session, channel_id: int) -> Optional[int]:
@@ -144,6 +166,10 @@ async def _wait_for_scheduled_job():
         # Caught by whatever ran before. Waiting now would block the shutdown
         raise asyncio.CancelledError()
     while True:
+        if is_downloading():
+            # A request that waits for its result (without background=true)
+            await asyncio.sleep(SCHEDULER_CHECK_SECONDS)
+            continue
         # The same condition as in the job's wait, else both could wait for each other
         if _go_first.intersection(_pending):
             break
@@ -175,14 +201,14 @@ async def run_before_next_channel() -> Set[int]:
     download is running: that one ends like any of the job's own downloads.
 
     Returns:
-        Ids of the channels that were downloaded successfully during the pause
+        Ids of the channels whose download began in the pause and was successful
     """
     _go_first.update(_pending)
     _downloaded.clear()
     try:
         while True:
             worker_alive = _worker is not None and not _worker.done()
-            busy = (_downloading and worker_alive) or (_transfer is not None and not _transfer.done())
+            busy = (_downloading and worker_alive) or is_downloading()
             if not busy and not (worker_alive and _go_first.intersection(_pending)):
                 return set(_downloaded)
             await asyncio.sleep(JOB_CHECK_SECONDS)
@@ -209,7 +235,7 @@ def resume():
 
 async def _run_channel(channel_id: int):
     """Download and clean up one channel with a session of its own."""
-    global _transfer
+    interrupts_job = channel_id in _go_first
     _go_first.discard(channel_id)
     db = SessionLocal()
     try:
@@ -225,11 +251,8 @@ async def _run_channel(channel_id: int):
             _create_failed_history_record(channel_id, "Channel is disabled", db)
             return
 
-        _transfer = asyncio.create_task(asyncio.to_thread(
-            video_download_service.process_channel_downloads, channel, db
-        ))
         try:
-            success, videos_downloaded, error_message = await asyncio.shield(_transfer)
+            success, videos_downloaded, error_message = await download(channel, db)
         except asyncio.CancelledError:
             db = SessionLocal()  # the thread still uses the old session, so do not close that one
             raise
@@ -237,7 +260,8 @@ async def _run_channel(channel_id: int):
             # process_channel_downloads has already recorded this in the history
             logger.error(f"Background download for '{channel.name}' failed: {error_message}")
             return
-        _downloaded.add(channel_id)
+        if interrupts_job:  # else it began before the job, with an older list of videos
+            _downloaded.add(channel_id)
         logger.info(f"Background download for '{channel.name}' completed: {videos_downloaded} videos downloaded")
 
         try:
