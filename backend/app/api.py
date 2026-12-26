@@ -1653,16 +1653,18 @@ async def get_scheduler_status(db: Session = Depends(get_db)):
     ).first()
 
     last_run_setting = db.query(ApplicationSettings).filter(
-        ApplicationSettings.key == "scheduler_last_run"
+        ApplicationSettings.key == "scheduled_downloads_last_run"  # Written by scheduler_lock
     ).first()
+    enabled = enabled_setting.value == "true" if enabled_setting else False
 
     return {
         # Explicit None check to ensure boolean type (handles None from scheduler_status)
         "scheduler_running": scheduler_status.get("scheduler_running") or False,
-        "scheduler_enabled": enabled_setting.value == "true" if enabled_setting else False,
+        "scheduler_enabled": enabled,
         "cron_schedule": cron_setting.value if cron_setting else None,
-        "next_run": scheduler_status.get("next_run_time"),
-        "last_run": last_run_setting.value if last_run_setting else None,
+        "next_run": scheduler_status.get("next_run_time") if enabled else None,
+        # Stored as naive UTC; without the Z a browser takes it for local time
+        "last_run": f"{last_run_setting.value}Z" if last_run_setting and last_run_setting.value else None,
         "download_job_active": scheduler_status.get("download_job_active", False),
         "total_jobs": scheduler_status.get("total_jobs", 0)
     }
@@ -1750,8 +1752,9 @@ async def toggle_scheduler(
     """
     Enable or disable the scheduler.
 
-    When disabled, scheduled downloads will not run, but the schedule
-    configuration is preserved.
+    When disabled, scheduled downloads will not run (neither global nor
+    per-channel ones), but the schedule configuration is preserved. A run that
+    has already started is not stopped, and manual downloads still work.
 
     Args:
         request: SchedulerEnableRequest with enabled boolean

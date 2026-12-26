@@ -40,6 +40,20 @@ from app.time_utils import utc_now
 logger = logging.getLogger(__name__)
 
 
+def _is_switched_off(db: Session) -> bool:
+    """
+    Whether the user turned off automatic downloads (the "scheduler_enabled" setting).
+
+    Every scheduled job asks this when it starts. The jobs themselves stay
+    planned, so that turning the switch on again needs no re-planning and
+    continues at the next due time.
+    """
+    setting = db.query(ApplicationSettings).filter(
+        ApplicationSettings.key == "scheduler_enabled"
+    ).first()
+    return setting is not None and setting.value == "false"
+
+
 def get_channels_for_global_run(db: Session):
     """
     Select the channels the global scheduled job should process.
@@ -93,6 +107,10 @@ async def scheduled_download_job():
     }
 
     try:
+        if _is_switched_off(db):
+            logger.info("Automatic downloads are turned off, skipping scheduled run")
+            return
+
         # Job-level overlap prevention
         with scheduler_lock(db, "scheduled_downloads"):
 
@@ -227,6 +245,10 @@ async def channel_download_job(channel_id: int):
     """
     db = SessionLocal()
     try:
+        if _is_switched_off(db):
+            logger.info(f"Automatic downloads are turned off, skipping scheduled run of channel {channel_id}")
+            return
+
         channel = db.query(Channel).filter(Channel.id == channel_id).first()
         if not channel:
             logger.warning(f"Per-channel job: channel {channel_id} no longer exists, skipping")
