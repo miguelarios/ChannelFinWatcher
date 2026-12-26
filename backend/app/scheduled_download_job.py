@@ -29,6 +29,7 @@ import os
 from typing import Tuple
 from pathlib import Path
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from app.database import SessionLocal
 from app.models import Channel, ApplicationSettings, DownloadHistory, Download
@@ -100,6 +101,7 @@ async def scheduled_download_job():
             # custom schedule_override run via their own per-channel jobs)
             channels = get_channels_for_global_run(db)
             downloaded_summary["total_channels"] = len(channels)
+            manually_done = set()
 
             if not channels:
                 logger.info("No enabled channels found for scheduled downloads")
@@ -112,6 +114,14 @@ async def scheduled_download_job():
                 channel_start_time = utc_now()
 
                 try:
+                    # Channels the user clicked on go first instead of after the whole job
+                    manually_done |= await _let_clicks_go_first()
+                    db.expire(channel)  # may have been changed or deleted in the meantime
+                    if channel.id in manually_done:
+                        logger.info(f"Channel '{channel.name}' was just downloaded manually, skipping")
+                        downloaded_summary["successful_channels"] += 1
+                        continue
+
                     logger.info(f"Processing channel: {channel.name} (ID: {channel.id})")
 
                     # Channel-level processing with error isolation
@@ -147,6 +157,10 @@ async def scheduled_download_job():
                         downloaded_summary["failed_channels"] += 1
                         logger.error(f"Channel '{channel.name}' failed: {error_message}")
 
+                except ObjectDeletedError:
+                    logger.info("Skipping a channel that was deleted during this run")
+                    continue
+
                 except Exception as e:
                     # Individual channel failure shouldn't stop the entire job
                     downloaded_summary["failed_channels"] += 1
@@ -164,25 +178,6 @@ async def scheduled_download_job():
                 f"{downloaded_summary['successful_channels']}/{downloaded_summary['total_channels']} channels successful, "
                 f"{downloaded_summary['total_videos']} total videos downloaded"
             )
-
-            # === BE-007: PROCESS MANUAL TRIGGER QUEUE ===
-            # Process any queued manual download requests after scheduled channels
-            logger.info("Checking for queued manual download requests")
-            try:
-                from app.manual_trigger_queue import process_queue
-
-                queue_successful, queue_failed = await process_queue(db)
-                if queue_successful > 0 or queue_failed > 0:
-                    logger.info(
-                        f"Processed manual trigger queue: {queue_successful} successful, {queue_failed} failed"
-                    )
-                    # Update summary to include queued requests
-                    downloaded_summary["manual_queue_successful"] = queue_successful
-                    downloaded_summary["manual_queue_failed"] = queue_failed
-
-            except Exception as e:
-                logger.error(f"Error processing manual trigger queue: {e}")
-                # Don't fail the entire job if queue processing fails
 
             # Update global job statistics
             _update_job_statistics(downloaded_summary, db)
@@ -241,6 +236,11 @@ async def channel_download_job(channel_id: int):
         # other. Custom schedules control *when* a channel runs, not parallelism
         # — sequential downloads are deliberate (one yt-dlp process at a time).
         with scheduler_lock(db, "scheduled_downloads"):
+            # Channels the user clicked on go first, also when many of these jobs follow each other
+            if channel_id in await _let_clicks_go_first():
+                logger.info(f"Channel '{channel.name}' was just downloaded manually, skipping")
+                return
+
             success, videos_downloaded, error_message = await _process_channel_with_recovery(channel, db)
 
             if success:
@@ -280,6 +280,26 @@ async def channel_download_job(channel_id: int):
         _create_failed_history_record(channel_id, str(e), db)
     finally:
         db.close()
+
+
+async def _let_clicks_go_first() -> set:
+    """
+    Download the channels the user clicked on before the job goes on.
+
+    Clicks are an extra: whatever goes wrong with them, the job continues and
+    counts no channel as failed or done because of it.
+
+    Returns:
+        Ids of the channels that were just downloaded, so the job can skip them
+    """
+    try:
+        # Import here to avoid circular dependency
+        from app.background_downloads import run_before_next_channel
+
+        return await run_before_next_channel()
+    except Exception as e:
+        logger.error(f"Could not run the waiting manual downloads, continuing without them: {e}")
+        return set()
 
 
 async def _process_channel_with_recovery(channel: Channel, db: Session) -> Tuple[bool, int, str]:

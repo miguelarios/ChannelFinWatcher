@@ -29,6 +29,7 @@ from app.utils import (
     initialize_default_settings,
     sync_all_settings_to_yaml
 )
+from app import background_downloads
 from app.api import router as api_router
 from app.scheduler_service import scheduler_service
 from app.time_utils import utc_now
@@ -150,6 +151,7 @@ async def lifespan(app: FastAPI):
         logger.info("Starting scheduler service...")
         await scheduler_service.start()
         logger.info("Scheduler service started successfully")
+        background_downloads.resume()
 
         # Configure access log filter (after Uvicorn logging setup completes)
         logger.info("Configuring access log filter...")

@@ -1053,7 +1053,11 @@ async def get_recent_logs(
 # === DOWNLOAD ENDPOINTS (User Story 5) ===
 
 @router.post("/channels/{channel_id}/download", response_model=DownloadTriggerResponse)
-async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db)):
+async def trigger_channel_download(
+    channel_id: int,
+    background: bool = Query(False, description="Return at once and download in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually trigger download process for a specific channel.
 
@@ -1062,11 +1066,17 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     sequentially to avoid overwhelming system resources.
 
     BE-007: Coordinate Manual Trigger with Scheduler Lock
-    - If scheduler is running: Returns 202 Accepted and queues the request
-    - If scheduler is idle: Returns 200 OK and executes immediately
+    - If a scheduled or background download is running: Queues the request and returns at once
+    - If nothing is running: Returns 200 OK and executes immediately
+
+    With background=true the response is sent before the download runs. Status
+    is then "started" or "queued", and the result is the first record in
+    GET /channels/{id}/download-history with an id above last_history_id, once
+    the channel has left manual_pending in GET /downloads/active.
 
     Args:
         channel_id: Database ID of the channel to download from
+        background: Do not wait for the download to finish
         db: Database session dependency
 
     Returns:
@@ -1093,14 +1103,14 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
         Response:
         {
             "status": "queued",
-            "message": "Scheduled job in progress. Manual download queued.",
+            "message": "Waiting for other downloads to finish.",
             "position": 1,
             "success": null,
             "videos_downloaded": null
         }
     """
     from fastapi import Response
-    from app.manual_trigger_queue import add_to_queue
+    from app import background_downloads
 
     # Find the channel
     channel = db.query(Channel).filter(Channel.id == channel_id).first()
@@ -1118,40 +1128,27 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
         ApplicationSettings.key == "scheduled_downloads_running"
     ).first()
 
-    if scheduler_running_flag and scheduler_running_flag.value == "true":
-        # Scheduler is running - queue this manual request
+    scheduler_running = bool(scheduler_running_flag and scheduler_running_flag.value == "true")
+
+    if background:
+        return background_downloads.start(db, channel_id, scheduler_running)
+
+    if scheduler_running or background_downloads.pending_channel_ids() or background_downloads.is_downloading():
+        # Another download is running - queue this manual request
         logger.info(
-            f"Scheduler is running, queueing manual download for channel {channel_id}"
+            f"Another download is running, queueing manual download for channel {channel_id}"
         )
 
-        try:
-            position = add_to_queue(db, channel_id)
-
-            # Return 202 Accepted with queue status
-            return DownloadTriggerResponse(
-                status="queued",
-                message="Scheduled job in progress. Manual download queued.",
-                position=position,
-                success=None,
-                videos_downloaded=None,
-                error_message=None,
-                download_history_id=None
-            )
-
-        except Exception as e:
-            logger.error(f"Failed to queue manual download for channel {channel_id}: {e}")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to queue download request: {str(e)}"
-            )
+        response = background_downloads.start(db, channel_id, scheduler_running)
+        response.status = "queued"
+        response.position = (response.position or 0) + 1  # 1-based here
+        return response
 
     # === IMMEDIATE EXECUTION (Scheduler not running) ===
     try:
         # Process channel downloads in a worker thread — this is minutes of
         # blocking yt-dlp work that must not stall the event loop
-        success, videos_downloaded, error_message = await asyncio.to_thread(
-            video_download_service.process_channel_downloads, channel, db
-        )
+        success, videos_downloaded, error_message = await background_downloads.download(channel, db)
 
         # === AUTOMATIC VIDEO CLEANUP ===
         # Clean up old videos if channel exceeds configured limit
@@ -1363,12 +1360,21 @@ async def get_active_downloads():
 
     Example:
         GET /api/v1/downloads/active
-        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1}
+        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1,
+                   "manual_pending": [3, 7]}
+
+    manual_pending lists the channels whose background download is waiting or
+    running, so a client notices when a restart dropped its request.
     """
     from app.progress_store import download_progress_store
+    from app import background_downloads
 
     active = download_progress_store.snapshot()
-    return {"active": active, "count": len(active)}
+    return {
+        "active": active,
+        "count": len(active),
+        "manual_pending": background_downloads.pending_channel_ids(),
+    }
 
 
 async def _progress_event_stream(request: Request):
