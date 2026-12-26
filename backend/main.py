@@ -17,12 +17,20 @@ from app.log_buffer import log_buffer_handler  # noqa: E402 (needs logging confi
 logging.getLogger().addHandler(log_buffer_handler)
 
 # Now import app modules (services will be instantiated with logging configured)
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db, SessionLocal
+from app.database import (
+    CHECKPOINT_SECONDS,
+    SessionLocal,
+    checkpoint_database,
+    close_database,
+    get_db,
+    open_database
+)
 from app.utils import (
     ensure_directories,
     get_directory_info,
@@ -77,6 +85,16 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+async def checkpoint_regularly():
+    """Bound what a power cut can undo (see app/database.py)."""
+    while True:
+        await asyncio.sleep(CHECKPOINT_SECONDS)
+        try:
+            await asyncio.to_thread(checkpoint_database)
+        except Exception as e:
+            logger.warning(f"Database checkpoint failed, will retry: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -97,6 +115,10 @@ async def lifespan(app: FastAPI):
         # Ensure directories exist
         ensure_directories()
         logger.info("Directory structure verified")
+
+        # Before the migrations, which must not find a journal mode that the
+        # file system cannot handle
+        open_database()
 
         # Run pending database migrations automatically
         # This ensures schema changes from Alembic migrations are applied
@@ -167,6 +189,7 @@ async def lifespan(app: FastAPI):
         raise
 
     # Application is ready, yield control
+    checkpoints = asyncio.create_task(checkpoint_regularly())
     yield
 
     # Shutdown
@@ -176,6 +199,8 @@ async def lifespan(app: FastAPI):
         logger.info("Scheduler service stopped successfully")
     except Exception as e:
         logger.error(f"Error during scheduler shutdown: {e}")
+    checkpoints.cancel()
+    close_database()
 
 
 # Create FastAPI app with lifespan management and comprehensive OpenAPI documentation
