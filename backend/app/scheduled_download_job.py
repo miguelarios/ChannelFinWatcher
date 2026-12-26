@@ -398,6 +398,54 @@ def _create_failed_history_record(channel_id: int, error_message: str, db: Sessi
         logger.error(f"Failed to create history record for channel {channel_id}: {e}")
 
 
+def _remove_video_files(file_path: Path, video_id: str) -> None:
+    """
+    Delete one video's files, and its folder if the folder belongs to it alone.
+
+    Downloads get a folder per video, but reindexed files can lie loose in a
+    season or channel folder, next to other videos. Those must survive.
+
+    Args:
+        file_path: Recorded path of the video file
+        video_id: YouTube video ID
+
+    Raises:
+        OSError: If a file cannot be deleted, or a symlink leads out of the media folder
+    """
+    video_dir = file_path.parent
+    if not video_dir.exists():
+        logger.warning(f"Video directory not found (already deleted?): {video_dir}")
+        return
+
+    media_root = Path(get_settings().media_dir)
+    if video_dir.is_relative_to(media_root) and not video_dir.resolve().is_relative_to(media_root.resolve()):
+        raise OSError(f"Refusing to follow a symlink out of the media folder: {video_dir}")
+
+    def is_own(path: Path) -> bool:
+        return f"[{video_id}]" in path.name or path.name.startswith(f"{file_path.stem}.")
+
+    if f"[{video_id}]" in video_dir.name:
+        # Other files in the video's own folder go with it, except another video
+        own_folder = not any(
+            p.name.lower().endswith(video_download_service.VIDEO_EXTENSIONS) and not is_own(p)
+            for p in video_dir.rglob("*")
+        )
+    elif video_dir == media_root or video_dir.parent == media_root or parse_season_dir(str(video_dir.name)):
+        own_folder = False
+    else:
+        own_folder = all(is_own(p) for p in video_dir.iterdir())
+
+    if own_folder:
+        shutil.rmtree(video_dir)
+        logger.debug(f"Deleted video directory: {video_dir}")
+        return
+
+    for path in video_dir.iterdir():
+        if is_own(path) and (path.is_symlink() or not path.is_dir()):
+            path.unlink()
+            logger.debug(f"Deleted video file: {path}")
+
+
 def _update_job_statistics(summary: dict, db: Session):
     """
     Update global job statistics for monitoring dashboard.
@@ -448,54 +496,6 @@ def _update_job_statistics(summary: dict, db: Session):
 
     except Exception as e:
         logger.error(f"Failed to update job statistics: {e}")
-
-
-def _remove_video_files(file_path: Path, video_id: str) -> None:
-    """
-    Delete one video's files, and its folder if the folder belongs to it alone.
-
-    Downloads get a folder per video, but reindexed files can lie loose in a
-    season or channel folder, next to other videos. Those must survive.
-
-    Args:
-        file_path: Recorded path of the video file
-        video_id: YouTube video ID
-
-    Raises:
-        OSError: If a file cannot be deleted, or a symlink leads out of the media folder
-    """
-    video_dir = file_path.parent
-    if not video_dir.exists():
-        logger.warning(f"Video directory not found (already deleted?): {video_dir}")
-        return
-
-    media_root = Path(get_settings().media_dir)
-    if video_dir.is_relative_to(media_root) and not video_dir.resolve().is_relative_to(media_root.resolve()):
-        raise OSError(f"Refusing to follow a symlink out of the media folder: {video_dir}")
-
-    def is_own(path: Path) -> bool:
-        return f"[{video_id}]" in path.name or path.name.startswith(f"{file_path.stem}.")
-
-    if f"[{video_id}]" in video_dir.name:
-        # Other files in the video's own folder go with it, except another video
-        own_folder = not any(
-            p.name.lower().endswith(video_download_service.VIDEO_EXTENSIONS) and not is_own(p)
-            for p in video_dir.rglob("*")
-        )
-    elif video_dir == media_root or video_dir.parent == media_root or parse_season_dir(str(video_dir.name)):
-        own_folder = False
-    else:
-        own_folder = all(is_own(p) for p in video_dir.iterdir())
-
-    if own_folder:
-        shutil.rmtree(video_dir)
-        logger.debug(f"Deleted video directory: {video_dir}")
-        return
-
-    for path in video_dir.iterdir():
-        if is_own(path) and (path.is_symlink() or not path.is_dir()):
-            path.unlink()
-            logger.debug(f"Deleted video file: {path}")
 
 
 async def cleanup_old_videos(channel: Channel, db: Session) -> int:
