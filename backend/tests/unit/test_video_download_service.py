@@ -265,6 +265,7 @@ class TestVideoDownloadService:
         """Test skipping video that's already downloaded successfully."""
         # Mock existing completed download
         existing_download = Mock()
+        existing_download.channel_id = test_channel.id
         existing_download.status = 'completed'
         mock_db.query.return_value.filter.return_value.first.return_value = existing_download
         

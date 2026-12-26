@@ -323,6 +323,7 @@ async def process_queue(db: Session) -> Tuple[int, int]:
                 failed += 1
 
         except Exception as e:
+            db.rollback()  # Else all later requests fail as well
             logger.error(f"Error processing queued request for channel {entry.get('channel_id', 'unknown')}: {e}")
             failed += 1
 

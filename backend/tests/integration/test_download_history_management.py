@@ -79,6 +79,7 @@ class TestDownloadHistoryManagement:
         
         # Mock existing completed download
         existing_download = Mock()
+        existing_download.channel_id = test_channel.id
         existing_download.status = 'completed'
         existing_download.file_exists = True
         mock_db.query.return_value.filter.return_value.first.return_value = existing_download
@@ -95,6 +96,7 @@ class TestDownloadHistoryManagement:
         
         # Mock existing download with missing file
         existing_download = Mock()
+        existing_download.channel_id = test_channel.id
         existing_download.status = 'completed'
         existing_download.file_exists = False
         mock_db.query.return_value.filter.return_value.first.return_value = existing_download

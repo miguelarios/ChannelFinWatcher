@@ -28,6 +28,7 @@ import shutil
 import os
 from typing import Tuple
 from pathlib import Path
+from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
@@ -149,11 +150,14 @@ async def scheduled_download_job():
 
                 except Exception as e:
                     # Individual channel failure shouldn't stop the entire job
+                    db.rollback()
                     downloaded_summary["failed_channels"] += 1
-                    logger.error(f"Unexpected error processing channel '{channel.name}': {e}")
+                    # Not channel.id: reading it raises if the channel was deleted meanwhile
+                    channel_id = inspect(channel).identity[0]
+                    logger.error(f"Unexpected error processing channel {channel_id}: {e}")
 
                     # Create failed history record for monitoring
-                    _create_failed_history_record(channel.id, str(e), db)
+                    _create_failed_history_record(channel_id, str(e), db)
 
                     continue  # Continue with next channel
 
@@ -181,6 +185,7 @@ async def scheduled_download_job():
                     downloaded_summary["manual_queue_failed"] = queue_failed
 
             except Exception as e:
+                db.rollback()
                 logger.error(f"Error processing manual trigger queue: {e}")
                 # Don't fail the entire job if queue processing fails
 
@@ -274,6 +279,7 @@ async def channel_download_job(channel_id: int):
             f"Per-channel job for channel {channel_id} skipped - another download job is running"
         )
     except Exception as e:
+        db.rollback()
         logger.error(f"Critical error in per-channel job for channel {channel_id}: {e}")
         # Record the failure so it's visible in the Download History view,
         # matching the global job's behavior for unexpected errors
@@ -328,6 +334,7 @@ async def _process_channel_with_recovery(channel: Channel, db: Session) -> Tuple
                 await asyncio.sleep(30)  # Wait before retry
 
         except Exception as e:
+            db.rollback()  # Else the retry and all later channels fail as well
             error_message = str(e)
             retry_count += 1
 
@@ -393,6 +400,7 @@ def _create_failed_history_record(channel_id: int, error_message: str, db: Sessi
         db.add(history)
         db.commit()
     except Exception as e:
+        db.rollback()
         logger.error(f"Failed to create history record for channel {channel_id}: {e}")
 
 
@@ -445,6 +453,7 @@ def _update_job_statistics(summary: dict, db: Session):
         db.commit()
 
     except Exception as e:
+        db.rollback()
         logger.error(f"Failed to update job statistics: {e}")
 
 
@@ -578,6 +587,6 @@ async def cleanup_old_videos(channel: Channel, db: Session) -> int:
         return deleted_count
 
     except Exception as e:
-        logger.error(f"Error during cleanup for channel '{channel.name}': {e}")
         db.rollback()
+        logger.error(f"Error during cleanup for channel '{channel.name}': {e}")
         return 0

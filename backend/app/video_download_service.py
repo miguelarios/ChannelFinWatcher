@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import yt_dlp
 
@@ -63,6 +64,8 @@ class VideoDownloadService:
         '720p': 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b',
         '480p': 'bv*[height<=480]+ba/b[height<=480]/bv*+ba/b',
     }
+
+    HANDLED_ELSEWHERE = "Another channel or run already takes care of this video."
 
     # Per-video retry policy:
     # - Within a run: retry transient failures up to WITHIN_RUN_RETRIES extra
@@ -275,12 +278,13 @@ class VideoDownloadService:
         Returns:
             Tuple of (should_download, existing_download_record)
         """
-        # Check database first
-        download = db.query(Download).filter(
-            Download.video_id == video_id,
-            Download.channel_id == channel.id
-        ).first()
-        
+        # Check database first. video_id is unique over all channels: YouTube lists
+        # a collaboration in every collaborator's channel, but we keep one copy.
+        download = db.query(Download).filter(Download.video_id == video_id).first()
+
+        if download and download.channel_id != channel.id:
+            return self._can_take_over(download, channel, db), download
+
         if download:
             if download.status == 'completed' and download.file_exists:
                 return False, download  # Skip - already have it
@@ -294,6 +298,10 @@ class VideoDownloadService:
                 return False, download
             elif not download.file_exists:
                 return True, download   # Re-download missing file
+            else:
+                # Never finished, e.g. the app was killed. The file on disk can be
+                # incomplete, and the record exists, so don't add the file below.
+                return True, download
         
         # No DB record - check disk
         settings = get_settings()
@@ -365,6 +373,43 @@ class VideoDownloadService:
                     not file.endswith('.part')):
                     return True
         return False
+
+    def _can_take_over(self, download: Download, channel: Channel, db: Session) -> bool:
+        """
+        Whether a channel may download a video that is recorded under another channel.
+
+        Only if that channel neither has the video nor still tries to get it (its cleanup
+        deleted the video, or it is disabled), and only if our own cleanup is certain to
+        keep it. Otherwise the channels would download and delete it in turns, in every run.
+        """
+        if download.status == 'completed' and download.file_exists:
+            return False
+        if download.status != 'completed' and download.channel is not None and download.channel.enabled:
+            return False
+        if not download.upload_date:
+            # Cleanup deletes videos without a date first, so one deletion is enough to know
+            return download.deleted_at is None
+
+        # Equal and missing dates count as newer, because cleanup may keep those instead
+        newer = db.query(Download).filter(
+            Download.channel_id == channel.id,
+            Download.status == 'completed',
+            Download.file_exists == True,  # noqa: E712 (SQLAlchemy expression)
+            Download.deleted_at.is_(None),
+            (Download.upload_date >= download.upload_date) | Download.upload_date.is_(None)
+        ).count()
+        return newer < channel.limit
+
+    def _is_in_own_library_folder(self, video_id: str, path: str) -> bool:
+        """
+        Whether a path is <media>/<channel>/<season>/<... [video_id]>/<file>.
+
+        Cleanup later deletes the folder that contains the recorded file, so a path
+        anywhere else must never be recorded.
+        """
+        relative = os.path.relpath(os.path.realpath(path), os.path.realpath(self.media_path))
+        parts = Path(relative).parts
+        return len(parts) == 4 and '..' not in parts and f"[{video_id}]" in parts[2]
 
     def _find_video_file_path(self, video_id: str, channel_dir_path: str) -> Optional[str]:
         """
@@ -1039,10 +1084,12 @@ class VideoDownloadService:
         
         try:
             # Check if download record already exists
-            existing_download = db.query(Download).filter(
-                Download.video_id == video_id,
-                Download.channel_id == channel.id
-            ).first()
+            existing_download = db.query(Download).filter(Download.video_id == video_id).first()
+            taken_over = None
+            if existing_download and existing_download.channel_id != channel.id:
+                if not self._can_take_over(existing_download, channel, db):
+                    return False, self.HANDLED_ELSEWHERE
+                taken_over, existing_download = existing_download, None
             
             if existing_download and existing_download.status == 'completed':
                 logger.info(f"Video {video_id} already downloaded successfully")
@@ -1053,6 +1100,20 @@ class VideoDownloadService:
                 download = existing_download
                 download.status = 'downloading'
                 download.error_message = None
+            elif taken_over:
+                # Change the record in place, so that one commit moves it completely or not
+                # at all. The upload date stays: it decides who may take the video over.
+                download = taken_over
+                download.channel_id = channel.id
+                download.status = 'downloading'
+                download.error_message = None
+                download.retry_count = 0
+                download.file_exists = False
+                download.file_path = None
+                download.file_size = None
+                download.deleted_at = None
+                download.completed_at = None
+                download.created_at = utc_now()
             else:
                 # Note: upload_date from flat extraction is usually NULL/None
                 # We'll populate it from .info.json after download completes
@@ -1066,7 +1127,13 @@ class VideoDownloadService:
                 )
                 db.add(download)
             
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                # A run in another session recorded the video since the check above
+                db.rollback()
+                logger.info(f"Skipping {video_title} ({video_id}): {self.HANDLED_ELSEWHERE}")
+                return False, self.HANDLED_ELSEWHERE
 
             # Configure yt-dlp for this specific video
             opts = self.download_opts.copy()
@@ -1093,6 +1160,9 @@ class VideoDownloadService:
             elif cookie_in_opts:
                 logger.debug(f"Using cookie file for download: {cookie_in_opts}")
 
+            final_paths = []  # Filled by yt-dlp once the finished video is in the library
+            opts['post_hooks'] = [final_paths.append]
+
             logger.info(f"Starting download: {video_title} ({video_id})")
             
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1108,6 +1178,10 @@ class VideoDownloadService:
 
                 # Verify download by finding the actual video file on disk
                 video_file_path = self._find_video_file_path(video_id, channel_dir_path)
+
+                # yt-dlp puts a collaboration into the folder of its host channel
+                if not video_file_path and final_paths and self._is_in_own_library_folder(video_id, final_paths[-1]):
+                    video_file_path = final_paths[-1]
 
                 if video_file_path and os.path.exists(video_file_path):
                     # SUCCESS: Video file exists on disk
@@ -1236,6 +1310,7 @@ class VideoDownloadService:
             # translator is tuned for yt-dlp's failure vocabulary, whereas this
             # branch catches unexpected non-yt-dlp errors (bugs, I/O, DB) whose
             # raw text is more useful verbatim for debugging.
+            db.rollback()  # After a failed statement the session is unusable until then
             error_msg = str(e)
             logger.error(f"Unexpected error downloading {video_title} ({video_id}): {error_msg}")
 
@@ -1322,14 +1397,17 @@ class VideoDownloadService:
             logger.info(f"Checking which videos are new...")
             new_videos = []
             existing_videos = []
+            taken_over = []  # Downloaded last, when it is known what else the channel keeps
 
             for video_info in videos:
                 should_download, existing_download = self.should_download_video(video_info['id'], channel, db)
 
                 if should_download:
-                    new_videos.append(video_info)
+                    is_taken_over = existing_download and existing_download.channel_id != channel.id
+                    (taken_over if is_taken_over else new_videos).append(video_info)
                 else:
                     existing_videos.append(video_info)
+            new_videos += taken_over
 
             # Log clear summary of what will happen
             if new_videos:
@@ -1360,6 +1438,8 @@ class VideoDownloadService:
                 if download_success:
                     downloaded_count += 1
                     logger.info(f"  ✅ Video {idx}/{len(new_videos)}: SUCCESS - {video_title_short}")
+                elif download_error == self.HANDLED_ELSEWHERE:
+                    skipped_count += 1
                 else:
                     # Log error but continue with remaining videos
                     logger.warning(f"  ❌ Video {idx}/{len(new_videos)}: FAILED - {video_title_short}: {download_error}")
@@ -1379,6 +1459,9 @@ class VideoDownloadService:
             return True, downloaded_count, None
             
         except Exception as e:
+            # The session is shared by the whole run. Without the rollback, a database
+            # error here would also fail every channel after this one.
+            db.rollback()
             error_msg = str(e)
             logger.error(f"Unexpected error processing channel {channel.name}: {error_msg}")
             
