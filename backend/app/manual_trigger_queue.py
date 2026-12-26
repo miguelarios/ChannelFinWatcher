@@ -17,7 +17,7 @@ read-modify-write of the JSON value cannot interleave.
 
 import json
 import logging
-from typing import List, Dict
+from typing import List, Dict, Optional
 from sqlalchemy.orm import Session
 
 from app.models import ApplicationSettings
@@ -26,6 +26,22 @@ from app.time_utils import utc_now
 logger = logging.getLogger(__name__)
 
 QUEUE_KEY = "manual_trigger_queue"
+
+
+def _parse(value: Optional[str]) -> List[Dict]:
+    """Return the usable entries of the stored JSON; anything else is ignored."""
+    try:
+        queue = json.loads(value or "[]")
+    except ValueError:
+        logger.warning("Invalid queue JSON, treating the queue as empty")
+        return []
+    if not isinstance(queue, list):
+        return []
+    # SQLite cannot look up an id beyond 64 bits
+    return [
+        entry for entry in queue
+        if isinstance(entry, dict) and type(entry.get("channel_id")) is int and 0 < entry["channel_id"] < 2**63
+    ]
 
 
 def add_to_queue(db: Session, channel_id: int) -> int:
@@ -49,16 +65,9 @@ def add_to_queue(db: Session, channel_id: int) -> int:
             ApplicationSettings.key == QUEUE_KEY
         ).first()
 
-        if queue_setting and queue_setting.value:
-            try:
-                queue = json.loads(queue_setting.value)
-            except json.JSONDecodeError:
-                logger.warning("Invalid queue JSON, resetting to empty queue")
-                queue = []
-        else:
-            queue = []
+        queue = _parse(queue_setting.value if queue_setting else None)
 
-        queued_ids = [entry.get("channel_id") for entry in queue]
+        queued_ids = [entry["channel_id"] for entry in queue]
         if channel_id in queued_ids:
             return queued_ids.index(channel_id) + 1
 
@@ -115,14 +124,7 @@ def get_queue(db: Session) -> List[Dict]:
             ApplicationSettings.key == QUEUE_KEY
         ).first()
 
-        if not queue_setting or not queue_setting.value:
-            return []
-
-        try:
-            return json.loads(queue_setting.value)
-        except json.JSONDecodeError:
-            logger.warning("Invalid queue JSON, returning empty queue")
-            return []
+        return _parse(queue_setting.value if queue_setting else None)
 
     except Exception as e:
         logger.error(f"Failed to get queue: {e}")
@@ -145,7 +147,7 @@ def remove_from_queue(db: Session, channel_id: int):
             ApplicationSettings.key == QUEUE_KEY
         ).first()
         if queue_setting:
-            remaining = [entry for entry in get_queue(db) if entry.get("channel_id") != channel_id]
+            remaining = [entry for entry in _parse(queue_setting.value) if entry["channel_id"] != channel_id]
             queue_setting.value = json.dumps(remaining)
             queue_setting.updated_at = utc_now()
             db.commit()

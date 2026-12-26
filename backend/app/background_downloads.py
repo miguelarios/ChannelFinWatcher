@@ -29,7 +29,6 @@ from app.database import SessionLocal
 from app.models import ApplicationSettings, Channel, DownloadHistory
 from app.scheduled_download_job import _create_failed_history_record, cleanup_old_videos
 from app.schemas import DownloadTriggerResponse
-from app.time_utils import utc_now
 from app.video_download_service import video_download_service
 
 logger = logging.getLogger(__name__)
@@ -37,11 +36,17 @@ logger = logging.getLogger(__name__)
 SCHEDULER_CHECK_SECONDS = 5
 JOB_CHECK_SECONDS = 1
 
-# A scheduled job is paused between two channels until the waiting channels are done
-_job_paused = False
+# Channels that a scheduled job is letting go first at the moment, each once
+_go_first: Set[int] = set()
 
 # The worker is past its wait for the scheduled job, so it may be downloading
 _downloading = False
+
+# The running download itself: its thread goes on if the worker is cancelled
+_transfer: Optional[asyncio.Task] = None
+
+# Channels downloaded successfully since a scheduled job last asked
+_downloaded: Set[int] = set()
 
 # Lock held while a channel's files are being removed, in versions where the
 # removal runs in a thread. Without such a lock the removal blocks the event
@@ -112,12 +117,12 @@ async def _run_pending():
                 with SessionLocal() as db:
                     remove_from_queue(db, channel_id)
                 await _run_channel(channel_id)
-            except asyncio.CancelledError:
-                # The app is shutting down, so this channel has to start over
-                with SessionLocal() as db:
-                    add_to_queue(db, channel_id)
-                raise
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
+                if isinstance(e, asyncio.CancelledError) or asyncio.current_task().cancelling():
+                    # The app is shutting down, so this channel has to start over
+                    with SessionLocal() as db:
+                        add_to_queue(db, channel_id)
+                    raise asyncio.CancelledError() from e
                 logger.error(f"Background download for channel {channel_id} failed: {e}")
             finally:
                 _pending.pop(channel_id, None)
@@ -135,17 +140,24 @@ async def _wait_for_scheduled_job():
     """
     global _downloading
     _downloading = False
+    if asyncio.current_task().cancelling():
+        # Caught by whatever ran before. Waiting now would block the shutdown
+        raise asyncio.CancelledError()
     while True:
-        # Only waiting channels may interrupt the job, nothing else this worker does
-        if _job_paused and _pending:
+        # The same condition as in the job's wait, else both could wait for each other
+        if _go_first.intersection(_pending):
             break
-        # New session per check, so no pooled connection is held while waiting
-        with SessionLocal() as db:
-            flag = db.query(ApplicationSettings).filter(
-                ApplicationSettings.key == "scheduled_downloads_running"
-            ).first()
-            if not flag or flag.value != "true":
-                break
+        try:
+            # New session per check, so no pooled connection is held while waiting
+            with SessionLocal() as db:
+                flag = db.query(ApplicationSettings).filter(
+                    ApplicationSettings.key == "scheduled_downloads_running"
+                ).first()
+                if not flag or flag.value != "true":
+                    break
+        except Exception as e:
+            # E.g. database is locked: giving up here would lose the request
+            logger.warning(f"Could not check for a running scheduled job, trying again: {e}")
         await asyncio.sleep(SCHEDULER_CHECK_SECONDS)
     _downloading = True
 
@@ -158,40 +170,47 @@ async def run_before_next_channel() -> Set[int]:
     job pauses meanwhile, so there is still only one download at a time. That
     also holds if this worker was already downloading when the job started.
 
+    Only clicks made before the pause are served, so repeated clicks cannot hold
+    the job up forever. It goes on if the worker is gone, but not while a
+    download is running: that one ends like any of the job's own downloads.
+
     Returns:
         Ids of the channels that were downloaded successfully during the pause
     """
-    global _job_paused
-    pause_start = utc_now()
-    paused = False
+    _go_first.update(_pending)
+    _downloaded.clear()
     try:
-        while _pending or (_downloading and _worker and not _worker.done()):
-            paused = _job_paused = True
+        while True:
+            worker_alive = _worker is not None and not _worker.done()
+            busy = (_downloading and worker_alive) or (_transfer is not None and not _transfer.done())
+            if not busy and not (worker_alive and _go_first.intersection(_pending)):
+                return set(_downloaded)
             await asyncio.sleep(JOB_CHECK_SECONDS)
     finally:
-        _job_paused = False
-    if not paused:
-        return set()
-
-    with SessionLocal() as db:
-        rows = db.query(DownloadHistory.channel_id).filter(
-            DownloadHistory.status == "completed", DownloadHistory.completed_at >= pause_start
-        )
-        return {row.channel_id for row in rows}
+        _go_first.clear()
 
 
 def resume():
-    """Continue with the channels that were still waiting when the app stopped."""
-    with SessionLocal() as db:
-        for entry in get_queue(db):
-            _pending.setdefault(entry["channel_id"], latest_history_id(db, entry["channel_id"]))
-        if _pending:
-            logger.info(f"Resuming {len(_pending)} manual download(s) from before the restart")
-            start(db, next(iter(_pending)), scheduler_running=False)
+    """
+    Continue with the channels that were still waiting when the app stopped.
+
+    Never raises: a damaged queue must not keep the app from starting.
+    """
+    try:
+        with SessionLocal() as db:
+            for entry in get_queue(db):
+                _pending.setdefault(entry["channel_id"], latest_history_id(db, entry["channel_id"]))
+            if _pending:
+                logger.info(f"Resuming {len(_pending)} manual download(s) from before the restart")
+                start(db, next(iter(_pending)), scheduler_running=False)
+    except Exception as e:
+        logger.error(f"Could not resume the manual downloads from before the restart: {e}")
 
 
 async def _run_channel(channel_id: int):
     """Download and clean up one channel with a session of its own."""
+    global _transfer
+    _go_first.discard(channel_id)
     db = SessionLocal()
     try:
         # Minutes may have passed since the click, so look at the channel again
@@ -206,13 +225,19 @@ async def _run_channel(channel_id: int):
             _create_failed_history_record(channel_id, "Channel is disabled", db)
             return
 
-        success, videos_downloaded, error_message = await asyncio.to_thread(
+        _transfer = asyncio.create_task(asyncio.to_thread(
             video_download_service.process_channel_downloads, channel, db
-        )
+        ))
+        try:
+            success, videos_downloaded, error_message = await asyncio.shield(_transfer)
+        except asyncio.CancelledError:
+            db = SessionLocal()  # the thread still uses the old session, so do not close that one
+            raise
         if not success:
             # process_channel_downloads has already recorded this in the history
             logger.error(f"Background download for '{channel.name}' failed: {error_message}")
             return
+        _downloaded.add(channel_id)
         logger.info(f"Background download for '{channel.name}' completed: {videos_downloaded} videos downloaded")
 
         try:
