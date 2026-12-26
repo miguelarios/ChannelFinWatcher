@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
 
 from app import database
@@ -21,7 +21,6 @@ def db_path(tmp_path, monkeypatch):
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE t (n INTEGER)")
     engine = create_engine(f"sqlite:///{path}", poolclass=NullPool)
-    event.listen(engine, "connect", database._set_synchronous)
     monkeypatch.setattr(database, "engine", engine)
     yield path
     database.close_database()

@@ -53,11 +53,9 @@ def create_tables():
     Base.metadata.create_all(bind=engine)
 
 
-@event.listens_for(engine, "connect")
-def _set_synchronous(connection, _record):
-    """Commit without waiting for the disk, which is only safe with a write-ahead log."""
-    if _wal_connection:
-        connection.execute("PRAGMA synchronous=NORMAL")
+def _commit_without_waiting(connection, _record):
+    """Set up a new connection. This is only safe with a write-ahead log."""
+    connection.execute("PRAGMA synchronous=NORMAL")
 
 
 def _supports_wal(path: str) -> bool:
@@ -103,6 +101,7 @@ def open_database():
             # Only a connection that has read something counts as a user of the log
             connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
             _wal_connection = connection
+            event.listen(engine, "connect", _commit_without_waiting)
             return
     except sqlite3.Error as e:
         logger.warning(f"Could not set the database journal mode, leaving it as it is: {e}")
