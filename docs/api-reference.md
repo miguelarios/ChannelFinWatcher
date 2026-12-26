@@ -188,7 +188,7 @@ Settings changes are mirrored to `config.yaml`.
 |--------|------|-------------|
 | `GET` | `/api/v1/scheduler/status` | Current schedule, next/last run, job count. |
 | `POST` | `/api/v1/scheduler/schedule` | Set the global cron schedule. |
-| `PUT` | `/api/v1/scheduler/enable` | Enable/disable the scheduler. |
+| `PUT` | `/api/v1/scheduler/enable` | Enable/disable all scheduled downloads, including per-channel schedules. |
 | `GET` | `/api/v1/scheduler/validate` | Validate a cron expression (no save). |
 
 - **schedule** `POST` body `{ "cron_expression": "0 */6 * * *" }` — 5-field cron;
