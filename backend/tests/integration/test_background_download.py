@@ -1,0 +1,326 @@
+"""Tests for POST /channels/{id}/download?background=true.
+
+The requests run on one event loop (httpx + ASGITransport) because TestClient
+starts a new loop per request, which would cancel the background worker.
+"""
+import asyncio
+import threading
+from unittest.mock import patch
+
+import httpx
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app import background_downloads
+from app.database import Base, get_db
+from app.models import ApplicationSettings, Channel, DownloadHistory
+from app.manual_trigger_queue import get_queue
+from app.scheduled_download_job import channel_download_job
+from main import app
+
+SERVICE = "app.video_download_service.video_download_service.process_channel_downloads"
+
+
+class FakeDownloads:
+    """Stands in for process_channel_downloads; blocks until released."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.lock = threading.Lock()
+        self.calls, self.sessions = [], []
+        self.running = self.max_running = 0
+        self.error = None
+
+    def __call__(self, channel, db):
+        with self.lock:
+            self.calls.append(channel.id)
+            self.sessions.append(db)
+            self.running += 1
+            self.max_running = max(self.max_running, self.running)
+        self.release.wait(5)
+        with self.lock:
+            self.running -= 1
+        if self.error:
+            raise self.error
+        db.add(DownloadHistory(channel_id=channel.id, status="completed", videos_downloaded=2))
+        db.commit()
+        return True, 2, None
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """File database with three channels, so sessions are really separate."""
+    engine = create_engine(f"sqlite:///{tmp_path}/t.db", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    request_sessions = []
+
+    def override_get_db():
+        db = Session()
+        request_sessions.append(db)
+        try:
+            yield db
+        finally:
+            db.close()
+
+    with Session() as db:
+        for i in (1, 2, 3):
+            db.add(Channel(id=i, url=f"https://www.youtube.com/@c{i}", channel_id=f"UC{i}", name=f"C{i}", limit=5))
+        db.add(ApplicationSettings(key="scheduled_downloads_running", value="false"))
+        db.commit()
+
+    monkeypatch.setattr(background_downloads, "SessionLocal", Session)
+    monkeypatch.setattr(background_downloads, "SCHEDULER_CHECK_SECONDS", 0.01)
+    app.dependency_overrides[get_db] = override_get_db
+    fake = FakeDownloads()
+    with patch(SERVICE, side_effect=fake):
+        yield Session, fake, request_sessions
+    fake.release.set()
+    app.dependency_overrides.clear()
+    engine.dispose()
+
+
+def run(scenario):
+    async def main():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            await asyncio.wait_for(scenario(client), 20)
+    asyncio.run(main())
+
+
+async def post(client, channel_id, query="?background=true"):
+    return await client.post(f"/api/v1/channels/{channel_id}/download{query}")
+
+
+async def pending(client):
+    return (await client.get("/api/v1/downloads/active")).json()["manual_pending"]
+
+
+async def until(condition):
+    while not condition():
+        await asyncio.sleep(0.01)
+
+
+async def idle():
+    await until(lambda: not background_downloads._pending)
+
+
+def set_value(Session, model, key, **values):
+    with Session() as db:
+        row = db.query(model).filter(key).first()
+        for name, value in values.items():
+            setattr(row, name, value)
+        db.commit()
+
+
+def set_scheduler(Session, running):
+    set_value(Session, ApplicationSettings, ApplicationSettings.key == "scheduled_downloads_running", value=running)
+
+
+def history(Session, channel_id):
+    with Session() as db:
+        rows = db.query(DownloadHistory).filter(DownloadHistory.channel_id == channel_id).order_by(DownloadHistory.id)
+        return [(row.id, row.status, row.error_message) for row in rows]
+
+
+def test_answers_while_download_is_running_and_uses_own_session(env):
+    Session, fake, request_sessions = env
+    with Session() as db:
+        db.add(DownloadHistory(channel_id=1, status="completed"))
+        db.commit()
+
+    async def scenario(client):
+        response = await post(client, 1)
+        assert response.status_code == 200
+        data = response.json()
+        assert (data["status"], data["success"], data["last_history_id"]) == ("started", None, 1)
+
+        await until(lambda: fake.calls)
+        assert fake.running == 1  # still blocked although the response is here
+        assert await pending(client) == [1]
+        fake.release.set()
+        await idle()
+        assert await pending(client) == []
+        assert fake.sessions[0] not in request_sessions
+        assert history(Session, 1)[-1] == (2, "completed", None)
+
+    run(scenario)
+
+
+def test_runs_one_at_a_time_in_order_without_duplicates(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        answers = [(await post(client, i)).json() for i in (1, 2, 3, 2, 1)]
+        assert [(a["status"], a["position"]) for a in answers] == [
+            ("started", None), ("queued", 1), ("queued", 2), ("queued", 1), ("started", None)
+        ]
+        fake.release.set()
+        await idle()
+        assert fake.calls == [1, 2, 3]
+        assert fake.max_running == 1
+
+        # Finished channels can be requested again
+        assert (await post(client, 2)).json()["status"] == "started"
+        await idle()
+        assert fake.calls == [1, 2, 3, 2]
+
+    run(scenario)
+
+
+def test_channel_deleted_or_disabled_before_its_turn(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        for i in (1, 2, 3):
+            await post(client, i)
+        await until(lambda: fake.calls)
+        with Session() as db:
+            db.delete(db.get(Channel, 2))
+            db.commit()
+        set_value(Session, Channel, Channel.id == 3, enabled=False)
+        fake.release.set()
+        await idle()
+
+    run(scenario)
+    assert fake.calls == [1]
+    assert history(Session, 2) == []
+    assert [row[1:] for row in history(Session, 3)] == [("failed", "Channel is disabled")]
+
+
+def test_unexpected_error_is_recorded_and_next_channel_still_runs(env):
+    Session, fake, _ = env
+    fake.error = RuntimeError("disk full")
+    fake.release.set()
+
+    async def scenario(client):
+        await post(client, 1)
+        await post(client, 2)
+        await idle()
+
+    run(scenario)
+    assert fake.calls == [1, 2]
+    for channel_id in (1, 2):
+        assert [row[1:] for row in history(Session, channel_id)] == [("failed", "disk full")]
+
+
+def test_cleanup_runs_after_success_and_its_error_does_not_fail_the_run(env):
+    Session, fake, _ = env
+    fake.release.set()
+
+    async def scenario(client):
+        with patch("app.background_downloads.cleanup_old_videos", side_effect=OSError("busy")) as cleanup:
+            await post(client, 1)
+            await idle()
+        assert cleanup.call_args[0][0].id == 1
+
+    run(scenario)
+    assert [row[1] for row in history(Session, 1)] == ["completed"]
+
+
+def test_waits_while_a_scheduled_job_runs(env):
+    """Covers a click during the job and a job that starts before a channel's turn."""
+    Session, fake, _ = env
+    set_scheduler(Session, "true")
+    fake.release.set()
+
+    async def scenario(client):
+        answers = [(await post(client, i)).json()["status"] for i in (1, 2, 1)]
+        assert answers == ["queued"] * 3
+        await asyncio.sleep(0.1)
+        assert fake.calls == []
+        assert await pending(client) == [1, 2]
+        with Session() as db:
+            assert get_queue(db) == []  # only one of the two queues may hold it
+        set_scheduler(Session, "false")
+        await idle()
+        assert fake.calls == [1, 2]
+
+    run(scenario)
+
+
+def test_scheduled_job_starting_second_is_not_skipped_and_adds_one_run(env):
+    """Existing overlap: a manual run does not hold back the schedule."""
+    Session, fake, _ = env
+
+    async def scenario(client):
+        for i in (1, 2):
+            await post(client, i)
+        await until(lambda: fake.calls)
+        with patch("app.scheduled_download_job.SessionLocal", Session):
+            job = asyncio.create_task(channel_download_job(3))
+            await until(lambda: 3 in fake.calls)
+            assert fake.max_running == 2
+            fake.release.set()
+            await job
+        await idle()
+        assert fake.calls == [1, 3, 2]
+
+    run(scenario)
+
+
+def test_does_not_start_while_the_channel_is_being_deleted(env, monkeypatch):
+    """With threaded deletes, the row still exists while files are removed."""
+    Session, fake, _ = env
+    fake.release.set()
+
+    async def scenario(client):
+        lock = asyncio.Lock()
+        monkeypatch.setattr(background_downloads, "_media_delete_lock", lock)
+        async with lock:
+            await post(client, 1)
+            await asyncio.sleep(0.1)
+            assert fake.calls == []
+            with Session() as db:
+                db.delete(db.get(Channel, 1))
+                db.commit()
+        await idle()
+        assert fake.calls == []
+
+    run(scenario)
+
+
+def test_channel_deleted_during_its_download(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        await post(client, 1)
+        await post(client, 2)
+        await until(lambda: fake.calls)
+        with patch("app.api.remove_channel_from_yaml"):
+            assert (await client.delete("/api/v1/channels/1")).status_code == 200
+        fake.error = RuntimeError("row is gone")
+        fake.release.set()
+        await idle()
+        assert fake.calls == [1, 2]  # the next channel is not affected
+
+    run(scenario)
+    assert history(Session, 1) == []  # no record for a channel that is gone
+
+
+def test_unknown_and_disabled_channels_are_rejected(env):
+    Session, fake, _ = env
+    set_value(Session, Channel, Channel.id == 3, enabled=False)
+
+    async def scenario(client):
+        assert (await post(client, 99)).status_code == 404
+        assert (await post(client, 3)).status_code == 400
+
+    run(scenario)
+    assert fake.calls == []
+
+
+def test_default_still_waits_for_the_result(env):
+    Session, fake, _ = env
+
+    async def scenario(client):
+        request = asyncio.create_task(post(client, 1, query=""))
+        await until(lambda: fake.calls)
+        await asyncio.sleep(0.1)
+        assert not request.done()
+        fake.release.set()
+        data = (await request).json()
+        assert (data["status"], data["success"], data["videos_downloaded"]) == ("completed", True, 2)
+        assert data["download_history_id"] == 1
+
+    run(scenario)

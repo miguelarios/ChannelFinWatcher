@@ -1108,7 +1108,11 @@ async def get_recent_logs(
 # === DOWNLOAD ENDPOINTS (User Story 5) ===
 
 @router.post("/channels/{channel_id}/download", response_model=DownloadTriggerResponse)
-async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db)):
+async def trigger_channel_download(
+    channel_id: int,
+    background: bool = Query(False, description="Return at once and download in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually trigger download process for a specific channel.
 
@@ -1120,8 +1124,14 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     - If scheduler is running: Returns 202 Accepted and queues the request
     - If scheduler is idle: Returns 200 OK and executes immediately
 
+    With background=true the response is sent before the download runs. Status
+    is then "started" or "queued", and the result is the first record in
+    GET /channels/{id}/download-history with an id above last_history_id, once
+    the channel has left manual_pending in GET /downloads/active.
+
     Args:
         channel_id: Database ID of the channel to download from
+        background: Do not wait for the download to finish
         db: Database session dependency
 
     Returns:
@@ -1156,6 +1166,7 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     """
     from fastapi import Response
     from app.manual_trigger_queue import add_to_queue
+    from app import background_downloads
 
     # Find the channel. If a channel delete is removing files right now, wait for
     # it: downloading into a directory that is being removed would leave files
@@ -1176,7 +1187,12 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
         ApplicationSettings.key == "scheduled_downloads_running"
     ).first()
 
-    if scheduler_running_flag and scheduler_running_flag.value == "true":
+    scheduler_running = bool(scheduler_running_flag and scheduler_running_flag.value == "true")
+
+    if background:
+        return background_downloads.start(db, channel_id, scheduler_running)
+
+    if scheduler_running:
         # Scheduler is running - queue this manual request
         logger.info(
             f"Scheduler is running, queueing manual download for channel {channel_id}"
@@ -1421,12 +1437,21 @@ async def get_active_downloads():
 
     Example:
         GET /api/v1/downloads/active
-        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1}
+        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1,
+                   "manual_pending": [3, 7]}
+
+    manual_pending lists the channels whose background download is waiting or
+    running, so a client notices when a restart dropped its request.
     """
     from app.progress_store import download_progress_store
+    from app import background_downloads
 
     active = download_progress_store.snapshot()
-    return {"active": active, "count": len(active)}
+    return {
+        "active": active,
+        "count": len(active),
+        "manual_pending": background_downloads.pending_channel_ids(),
+    }
 
 
 async def _progress_event_stream(request: Request):

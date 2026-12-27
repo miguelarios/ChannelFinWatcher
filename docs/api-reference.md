@@ -97,6 +97,14 @@ running. → stats `{ found, missing, added, skipped, errors }`.
 Runs immediately when idle (**200**), or queues behind a running scheduled job
 (**202**, with queue `position`). 400 if the channel is disabled.
 
+By default the response is sent when the download is finished. With the query
+parameter `background=true` it is sent at once, with `status` `started` or
+`queued` (one manual download runs at a time, after a running scheduled job).
+While it waits or runs, the channel is listed in `manual_pending` of
+`GET /downloads/active`. The result is then the newest `download-history` record
+with an `id` above `last_history_id`. If there is none, or it is still `running`,
+the app was restarted and the request is lost.
+
 ---
 
 ## Downloads
@@ -125,8 +133,11 @@ immediately (with within-run retries), and returns
 
 ### `GET /api/v1/downloads/active`
 `{ active: [{ video_id, channel_id, channel_name, title, status, percent,
-downloaded_bytes, total_bytes, speed, eta_seconds, started_at }], count }`.
+downloaded_bytes, total_bytes, speed, eta_seconds, started_at }], count,
+manual_pending }`.
 `status` is `starting` → `downloading` → `processing` (merge/embed).
+`manual_pending` lists the ids of channels with a waiting or running
+`background=true` download.
 
 ### `GET /api/v1/downloads/progress/stream`
 `text/event-stream`. Emits `data: {active, count}\n\n` once per second until the
