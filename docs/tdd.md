@@ -119,8 +119,9 @@ variables, not YAML — see [§7 Tech Stack](#7-tech-stack) and the
 
 #### Core Algorithms
 - **Recent Video Detection**: A lightweight `extract_flat` yt-dlp query lists the
-  channel's most recent uploads; Shorts and live streams are filtered out at
-  extraction time. The configured `limit` bounds how many are kept.
+  channel's most recent uploads; Shorts are filtered out at extraction time.
+  Running live streams and upcoming premieres are skipped until they are
+  finished videos. The configured `limit` bounds how many are kept.
 - **Duplicate Prevention**: `should_download_video()` decides per video using the
   **database + disk state** (not an `archive.txt`): already-completed videos with
   a file on disk are skipped; missing files are re-downloaded; orphaned files on
