@@ -21,6 +21,7 @@ from app.scheduled_download_job import (
 from app.models import Channel, DownloadHistory, ApplicationSettings, Download
 from app.overlap_prevention import JobAlreadyRunningError
 from app.time_utils import utc_now
+from app.utils import YOUTUBE_UNREACHABLE
 
 
 class TestScheduledDownloadJob:
@@ -65,9 +66,7 @@ class TestScheduledDownloadJob:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Verify both channels were processed
         assert mock_process.call_count == 2
@@ -108,9 +107,7 @@ class TestScheduledDownloadJob:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Both channels should be attempted
         assert mock_process.call_count == 2
@@ -128,9 +125,7 @@ class TestScheduledDownloadJob:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Verify statistics were updated (might be called from within context manager)
         assert mock_update_stats.call_count >= 0  # Should be called, but context manager makes it tricky
@@ -140,7 +135,7 @@ class TestScheduledDownloadJob:
     @patch('app.scheduled_download_job.SessionLocal')
     @patch('app.scheduled_download_job._process_channel_with_recovery')
     async def test_job_processes_manual_queue(self, mock_process, mock_session_local, mock_lock):
-        """Test that manual trigger queue is processed after scheduled channels."""
+        """Test that manual downloads get their turn before a channel."""
         # Create at least one channel so job doesn't return early
         channel1 = Mock(id=1, name="Channel 1")
 
@@ -154,14 +149,45 @@ class TestScheduledDownloadJob:
         # Mock successful channel processing
         mock_process.return_value = (True, 5, None)
 
-        # Mock queue processing from the correct module
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_process_queue:
-            mock_process_queue.return_value = (2, 1)  # 2 successful, 1 failed
+        with patch('app.background_downloads.run_before_next_channel', new_callable=AsyncMock) as mock_process_queue:
+            mock_process_queue.return_value = {1}  # just downloaded manually
 
             await scheduled_download_job()
 
-            # Verify queue was processed
+            mock_process.assert_not_called()  # not a second time in this run
             mock_process_queue.assert_called_once()
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcomes, expected_attempts", [
+        # Outage: three channels in a row are enough to give up on the run
+        ([YOUTUBE_UNREACHABLE] * 6, 3),
+        # Any other outcome in between proves the network works
+        ([YOUTUBE_UNREACHABLE, YOUTUBE_UNREACHABLE, None, YOUTUBE_UNREACHABLE, YOUTUBE_UNREACHABLE, "Other"], 6),
+    ])
+    @patch('app.notification_service.send_notification')
+    @patch('app.scheduled_download_job.cleanup_old_videos', new_callable=AsyncMock, return_value=0)
+    @patch('app.scheduled_download_job.SessionLocal')
+    @patch('app.scheduled_download_job._process_channel_with_recovery')
+    async def test_job_gives_up_when_youtube_is_unreachable(
+            self, mock_process, mock_session_local, mock_cleanup, mock_notify,
+            outcomes, expected_attempts, db_session):
+        """Test that a dead network ends the run, with every channel still accounted for."""
+        for i in range(6):
+            db_session.add(Channel(url=f"https://www.youtube.com/@c{i}", channel_id=f"UC{i}", name=f"C{i}"))
+        db_session.commit()
+        mock_session_local.return_value = db_session
+        mock_process.side_effect = [(error is None, 0, error) for error in outcomes]
+
+        await scheduled_download_job()
+
+        assert mock_process.call_count == expected_attempts
+        # Channels that were not tried get their own failed row
+        rows = db_session.query(DownloadHistory).all()
+        assert [row.error_message for row in rows] == [
+            f"Not checked: {YOUTUBE_UNREACHABLE}"] * (6 - expected_attempts)
+        failed = 6 - outcomes.count(None)
+        assert mock_notify.call_args[0][2].startswith(f"{failed} of 6 channels failed")
 
 
 class TestProcessChannelWithRecovery:
@@ -434,9 +460,7 @@ class TestJobStatisticsSummary:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Verify summary was passed to update function
         mock_update.assert_called_once()

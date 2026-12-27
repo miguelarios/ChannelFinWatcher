@@ -1,11 +1,15 @@
 """Video download service for YouTube channels using yt-dlp."""
+import asyncio
 import os
 import logging
 import json
+import threading
 import time
+import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import yt_dlp
 
@@ -13,8 +17,10 @@ from app.models import Channel, Download, DownloadHistory
 from app.config import get_settings
 from app.utils import (
     channel_dir_name,
+    is_connection_failure,
     is_retryable_error,
     YtdlpErrorCapture,
+    YOUTUBE_UNREACHABLE,
     friendly_download_error,
 )
 from app.nfo_service import get_nfo_service
@@ -23,6 +29,29 @@ from app.progress_store import download_progress_store
 from app.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
+
+# Error of a video or run that was cut off because the app stopped
+INTERRUPTED_ERROR = "Interrupted by a restart of the app."
+
+
+def mark_interrupted_downloads(db: Session) -> int:
+    """
+    Mark downloads that a killed process left behind as failed.
+
+    Called at startup, when nothing can be downloading yet. Otherwise they stay
+    "downloading" forever, and only failed videos have a Retry button.
+
+    Returns:
+        Number of videos marked
+    """
+    videos = db.query(Download).filter(Download.status == 'downloading').update(
+        {'status': 'failed', 'file_exists': False, 'error_message': INTERRUPTED_ERROR}
+    )
+    db.query(DownloadHistory).filter(DownloadHistory.status == 'running').update(
+        {'status': 'failed', 'error_message': INTERRUPTED_ERROR, 'completed_at': utc_now()}
+    )
+    db.commit()
+    return videos
 
 
 class VideoDownloadService:
@@ -52,6 +81,12 @@ class VideoDownloadService:
     # Used for file detection, verification, and .info.json path derivation
     VIDEO_EXTENSIONS = ('.mkv', '.mp4', '.webm', '.avi', '.mov', '.flv', '.m4v', '.3gp')
 
+    # Files this app writes next to a video. ffprobe never finds a title in
+    # these, so probing them only costs a process spawn. Keep other types out
+    # unless that holds for them too (e.g. ffprobe can read a title from a
+    # .description file whose text looks like song lyrics).
+    SIDECAR_EXTENSIONS = ('.info.json', '.nfo', '.webp', '.jpg', '.vtt')
+
     # Quality preset → yt-dlp format string (US-015).
     # Each capped preset falls back to progressively lower quality and finally
     # to best-available, so downloads degrade gracefully when the preferred
@@ -64,6 +99,8 @@ class VideoDownloadService:
         '480p': 'bv*[height<=480]+ba/b[height<=480]/bv*+ba/b',
     }
 
+    HANDLED_ELSEWHERE = "Another channel or run already takes care of this video."
+
     # Per-video retry policy:
     # - Within a run: retry transient failures up to WITHIN_RUN_RETRIES extra
     #   times with a short backoff (handles brief network hiccups)
@@ -73,6 +110,29 @@ class VideoDownloadService:
     WITHIN_RUN_RETRIES = 2
     RETRY_BACKOFF_SECONDS = 10
     MAX_AUTO_RETRIES = 5
+    # Stop downloading fragments in parallel, until the next restart, after this
+    # many videos failed that way. Caps what it can cost in total if YouTube
+    # ever starts to block parallel requests.
+    MAX_PARALLEL_FAILURES = 2
+
+    # yt-dlp live_status values of videos that are not finished yet. A running stream would be
+    # recorded until it ends, and a coming premiere has nothing to download. Finished
+    # streams ('was_live') are normal videos.
+    UNFINISHED_LIVE_STATUSES = ('is_live', 'is_upcoming')
+    UNFINISHED_LIVE_MESSAGE = (
+        "This is a live stream or premiere that has not finished yet. "
+        "It is downloaded once it is a regular video."
+    )
+
+    # Limits for downloading deleted videos again. New videos are not affected.
+    # - Per channel and run: raising a limit can bring back up to 100 videos at
+    #   once, and the channels after this one have to wait for them. 10 is the
+    #   default video limit, so the usual case is still done in one run.
+    # - Free space to keep on the media volume: enough for the new videos of a
+    #   few runs. A fixed size, because on a large disk that is 95% full, as is
+    #   common on a NAS, there is still plenty of room.
+    MAX_REDOWNLOADS_PER_RUN = 10
+    REDOWNLOAD_MIN_FREE_BYTES = 10 * 1024 ** 3
 
     def __init__(self):
         """
@@ -83,9 +143,16 @@ class VideoDownloadService:
         """
         settings = get_settings()
 
+        self._parallel_failures = 0
+        self._parallel_failed_videos = set()  # Waiting for their one-at-a-time retry
+
         # Base paths for media organization
         self.media_path = settings.media_dir
         self.temp_path = settings.temp_dir
+        self._videos_in_progress = {}  # video_id -> the call that is downloading it
+
+        self._stopping = threading.Event()
+        self._running_threads = set()  # Threads inside process_channel_downloads
 
         # Check if DEBUG logging is enabled for level-aware yt-dlp verbosity
         is_debug = logger.isEnabledFor(logging.DEBUG)
@@ -128,7 +195,22 @@ class VideoDownloadService:
                 'upload_date:(?s)(?P<meta_DATE_RELEASED>.+)',
                 'uploader:%(meta_ARTIST)s'
             ],
-            'concurrent_fragments': 4,
+            # Option names of the Python API, which differ from the CLI flags
+            # (yt-dlp silently ignores unknown names). Only fragmented (HLS/DASH)
+            # formats download in parallel; single-file HTTPS formats don't.
+            'concurrent_fragment_downloads': 4,
+            # The API retries nothing by default (the CLI retries 10 times), and
+            # by default skips a fragment it can't get. Without these, one failed
+            # fragment leaves a hole in a video we then mark as completed.
+            'retries': 5,
+            'fragment_retries': 5,
+            'skip_unavailable_fragments': False,
+            # 0.5s, 1s, then 2s: short on purpose, because every broken video
+            # holds up the run. download_video_with_retry handles longer trouble.
+            'retry_sleep_functions': {
+                'http': self._download_retry_delay,
+                'fragment': self._download_retry_delay,
+            },
             'ignoreerrors': True,  # Continue on individual video errors
             # Level-aware logging: verbose only in DEBUG mode, quiet in INFO mode
             'quiet': not is_debug,           # Suppress output unless DEBUG
@@ -189,6 +271,34 @@ class VideoDownloadService:
             logger.info(f"[VideoDownloadService] Using cookies file for video discovery: {self.cookie_file}")
         else:
             logger.warning(f"[VideoDownloadService] Cookies file not found for video discovery at {self.cookie_file}")
+
+    @staticmethod
+    def _download_retry_delay(n: int) -> float:
+        """Seconds yt-dlp waits before retry number n (0-based) of one request."""
+        return min(0.5 * 2 ** n, 2)
+
+    def _discard_fragment_resume_state(self, video_id: str, include_finished: bool = False) -> None:
+        """
+        Make yt-dlp rebuild a half-finished fragmented download of this video.
+
+        With parallel fragments, yt-dlp's worker threads advance the fragment
+        index while it is being saved to the .ytdl file. The saved index can be
+        too high, and resuming from it silently skips fragments. The partial
+        file goes first: yt-dlp would append to one that has no .ytdl file.
+        Single-file partials (no .ytdl) always resume correctly, so they stay.
+        Complete out-of-order fragments (.part-FragN) do too, but they are only
+        worth their disk space while another attempt follows in this run.
+
+        Args:
+            video_id: YouTube video ID
+            include_finished: Also delete the complete fragments
+        """
+        if include_finished:
+            for fragment in Path(self.temp_path).rglob(f"*[[]{video_id}]*.part-Frag*"):
+                fragment.unlink(missing_ok=True)
+        for ytdl_file in Path(self.temp_path).rglob(f"*[[]{video_id}]*.ytdl"):
+            ytdl_file.with_suffix('.part').unlink(missing_ok=True)
+            ytdl_file.unlink(missing_ok=True)
 
     def _filter_shorts(self, info, *, incomplete):
         """
@@ -263,6 +373,32 @@ class VideoDownloadService:
         
         return None
     
+    async def stop(self, timeout: float = 4):
+        """
+        End running channel downloads because the app is shutting down.
+
+        Python cannot stop a thread from outside, and the process only exits
+        when its threads have ended. A download therefore ends itself at its
+        next progress report. Merging and moving a finished file is not cut
+        off, because that would leave a broken file in the media folder.
+
+        Args:
+            timeout: Seconds to wait for the runs to record their result. Must
+                stay below the 10 seconds after which supervisord and Docker
+                kill the process.
+        """
+        self._stopping.set()
+        for _ in range(int(timeout / 0.1)):
+            if not self._running_threads:
+                return
+            await asyncio.sleep(0.1)
+        logger.warning("Shutting down although a download is still busy")
+
+    def _raise_if_stopping(self):
+        """Abort during a shutdown; yt-dlp passes this exception on to us."""
+        if self._stopping.is_set():
+            raise yt_dlp.utils.DownloadCancelled(INTERRUPTED_ERROR)
+
     def should_download_video(self, video_id: str, channel: Channel, db: Session) -> Tuple[bool, Optional[Download]]:
         """
         Determine if a video should be downloaded based on database and disk state.
@@ -275,15 +411,22 @@ class VideoDownloadService:
         Returns:
             Tuple of (should_download, existing_download_record)
         """
-        # Check database first
-        download = db.query(Download).filter(
-            Download.video_id == video_id,
-            Download.channel_id == channel.id
-        ).first()
-        
+        # Check database first. video_id is unique over all channels: YouTube lists
+        # a collaboration in every collaborator's channel, but we keep one copy.
+        download = db.query(Download).filter(Download.video_id == video_id).first()
+
+        if download and download.channel_id != channel.id:
+            return self._can_take_over(download, channel, db), download
+
         if download:
             if download.status == 'completed' and download.file_exists:
                 return False, download  # Skip - already have it
+            elif download.status == 'failed' and self._find_channel_video(
+                video_id, channel, get_settings().media_dir
+            ):
+                # Older versions marked a download failed when they looked in the wrong
+                # folder. Let download_video record the file, even after the retry cap.
+                return True, download
             elif download.status == 'failed' and download.retry_count >= self.MAX_AUTO_RETRIES:
                 # Permanently failing video - stop auto-retrying it every run.
                 # A manual retry (which resets retry_count) can revive it.
@@ -293,13 +436,20 @@ class VideoDownloadService:
                 )
                 return False, download
             elif not download.file_exists:
+                if self._cleanup_could_delete(download, channel, db):
+                    logger.debug(f"Skipping video {video_id}: channel already holds {channel.limit} newer videos")
+                    return False, download
+                if download.status == 'completed' and self._relink_file_on_disk(download, channel, db):
+                    return False, download
                 return True, download   # Re-download missing file
+            else:
+                # Never finished, e.g. the app was killed. The file on disk can be
+                # incomplete, and the record exists, so don't add the file below.
+                return True, download
         
         # No DB record - check disk
         settings = get_settings()
-        channel_dir = channel_dir_name(channel)  # Helper function for safe path construction
-        media_path = os.path.join(settings.media_dir, channel_dir)
-        video_file_path = self._find_video_file_path(video_id, media_path)
+        video_file_path = self._find_channel_video(video_id, channel, settings.media_dir)
 
         if video_file_path:
             # Extract metadata (.info.json + embedded fallback)
@@ -346,7 +496,73 @@ class VideoDownloadService:
                 return True, None
 
         return True, None  # Need to download
-    
+
+    def _cleanup_could_delete(self, download: Download, channel: Channel, db: Session) -> bool:
+        """
+        Whether cleanup_old_videos could delete this video again after a re-download.
+
+        YouTube's newest N and the N we keep can differ: when a creator hides a
+        video that we still have, YouTube lists one older video instead. Without
+        this check that video would be downloaded and deleted on every run.
+
+        Kept videos with the same or no upload date count as newer: the order of
+        equal dates is not defined, and this way a video that passes is certain
+        to stay. A video that was downloaded without yielding a date counts as
+        the oldest, as in cleanup. One that was never downloaded has no date yet
+        either, but can be brand new, so it is always allowed.
+        """
+        if not download.upload_date and download.status != 'completed':
+            return False
+
+        kept = db.query(Download).filter(
+            Download.channel_id == channel.id,
+            Download.id != download.id,
+            Download.status == 'completed',
+            Download.file_exists == True,  # noqa: E712 (SQLAlchemy expression)
+            Download.deleted_at.is_(None)
+        )
+        if download.upload_date:
+            kept = kept.filter(
+                (Download.upload_date >= download.upload_date) | Download.upload_date.is_(None)
+            )
+        return kept.count() >= channel.limit
+
+    def _has_space_to_redownload(self, download: Optional[Download]) -> bool:
+        """
+        Whether the media volume keeps its reserve if this video is downloaded again.
+
+        The video counts twice, because merging needs room for a second copy. If
+        the free space is unknown, the answer is yes: a failing check must not
+        block downloads.
+        """
+        try:
+            usage = shutil.disk_usage(self.media_path)
+        except OSError as e:
+            logger.warning(f"Could not read free space of {self.media_path}: {e}")
+            return True
+        if not usage.total:  # Some network mounts report no sizes at all
+            return True
+        size = (download.file_size if download else None) or 0
+        return usage.free >= self.REDOWNLOAD_MIN_FREE_BYTES + 2 * size
+
+    def _relink_file_on_disk(self, download: Download, channel: Channel, db: Session) -> bool:
+        """
+        Mark a video as present again if its file is on disk after all.
+
+        For example after a reindex while the media volume was not mounted:
+        without this, every video of the channel would be downloaded again.
+        """
+        video_file_path = self._find_video_file_path(
+            download.video_id, os.path.join(self.media_path, channel_dir_name(channel))
+        )
+        if not video_file_path:
+            return False
+        download.file_exists = True
+        download.file_path = video_file_path
+        download.deleted_at = None
+        db.commit()
+        return True
+
     def check_video_on_disk(self, video_id: str, media_path: str) -> bool:
         """
         Check if video file exists on disk by looking for [video_id] in filename.
@@ -365,6 +581,43 @@ class VideoDownloadService:
                     not file.endswith('.part')):
                     return True
         return False
+
+    def _can_take_over(self, download: Download, channel: Channel, db: Session) -> bool:
+        """
+        Whether a channel may download a video that is recorded under another channel.
+
+        Only if that channel neither has the video nor still tries to get it (its cleanup
+        deleted the video, or it is disabled), and only if our own cleanup is certain to
+        keep it. Otherwise the channels would download and delete it in turns, in every run.
+        """
+        if download.status == 'completed' and download.file_exists:
+            return False
+        if download.status != 'completed' and download.channel is not None and download.channel.enabled:
+            return False
+        if not download.upload_date:
+            # Cleanup deletes videos without a date first, so one deletion is enough to know
+            return download.deleted_at is None
+
+        # Equal and missing dates count as newer, because cleanup may keep those instead
+        newer = db.query(Download).filter(
+            Download.channel_id == channel.id,
+            Download.status == 'completed',
+            Download.file_exists == True,  # noqa: E712 (SQLAlchemy expression)
+            Download.deleted_at.is_(None),
+            (Download.upload_date >= download.upload_date) | Download.upload_date.is_(None)
+        ).count()
+        return newer < channel.limit
+
+    def _is_in_own_library_folder(self, video_id: str, path: str) -> bool:
+        """
+        Whether a path is <media>/<channel>/<season>/<... [video_id]>/<file>.
+
+        Cleanup later deletes the folder that contains the recorded file, so a path
+        anywhere else must never be recorded.
+        """
+        relative = os.path.relpath(os.path.realpath(path), os.path.realpath(self.media_path))
+        parts = Path(relative).parts
+        return len(parts) == 4 and '..' not in parts and f"[{video_id}]" in parts[2]
 
     def _find_video_file_path(self, video_id: str, channel_dir_path: str) -> Optional[str]:
         """
@@ -409,6 +662,41 @@ class VideoDownloadService:
                         return full_path
 
         logger.warning(f"No video file found for video_id={video_id} in {channel_dir_path}")
+        return None
+
+    def _find_channel_video(self, video_id: str, channel: Channel, media_root: str) -> Optional[str]:
+        """
+        Find a video in any of the channel's folders.
+
+        yt-dlp names the folder itself, from YouTube's current channel name and with
+        its own character replacements ("AC/DC" becomes "AC⧸DC"), so it can differ from
+        channel_dir_name(). Only the "[channel_id]" ending is always the same.
+
+        Args:
+            video_id: YouTube video ID (11 characters)
+            channel: Channel database model
+            media_root: Media directory that holds the channel folders
+
+        Returns:
+            Full path to video file if found, None otherwise
+        """
+        expected_dir = channel_dir_name(channel)
+        video_file_path = self._find_video_file_path(video_id, os.path.join(media_root, expected_dir))
+        if video_file_path:
+            return video_file_path
+
+        # Only now list the media root, which can be slow on a NAS
+        try:
+            names = sorted(os.listdir(media_root))
+        except OSError as e:
+            logger.warning(f"Could not list media directory {media_root}: {e}")
+            return None
+
+        for name in names:
+            if name.endswith(f"[{channel.channel_id}]") and name != expected_dir:
+                video_file_path = self._find_video_file_path(video_id, os.path.join(media_root, name))
+                if video_file_path:
+                    return video_file_path
         return None
 
     def _wait_for_info_json_ready(self, video_file_path: str, timeout: int = 10, check_interval: float = 0.2) -> bool:
@@ -785,11 +1073,17 @@ class VideoDownloadService:
         """
         Query channel for recent videos using robust fallback approach.
 
+        If YouTube can't be reached at all, only the first strategy is tried: the
+        others use the same host, and each can take minutes to time out.
+
         This method tries multiple extraction strategies in order:
         1. Channel /videos tab - excludes shorts and live streams naturally
         2. Uploads playlist (UC -> UU conversion) - fallback, includes all content
         3. Original channel URL
         4. Non-flat extraction as last resort
+
+        A short answer (below min(limit, max(3, limit // 3))) is cross-checked
+        against the uploads playlist, and the longest list seen is returned.
 
         Args:
             channel_url: YouTube channel URL (fallback if channel_id not provided)
@@ -808,6 +1102,8 @@ class VideoDownloadService:
         cookies_applied = os.path.exists(self.cookie_file)
         logger.info(f"Discovering videos for channel {channel_id or 'from URL'} (limit: {limit})")
         
+        failure = "Could not extract videos using any method"
+
         # Define fallback URLs to try in order
         fallback_attempts = []
 
@@ -847,13 +1143,24 @@ class VideoDownloadService:
             }
         })
         
+        best_videos = []          # Longest list seen so far that was below the threshold
+        channel_answered = False  # That includes a list from the channel itself, not only its uploads playlist
+
         # Try each fallback in order
         for attempt_num, attempt in enumerate(fallback_attempts, 1):
+            # The channel URL lists the Videos tab again (slowly, when non-flat), so it
+            # is only worth trying if the channel hasn't given us a list yet
+            if channel_answered and attempt['url'] == channel_url:
+                break
+
             try:
                 # Configure yt-dlp options
                 opts = self.query_opts.copy()
                 opts['playlistend'] = limit
                 opts.update(attempt['opts_override'])
+                # ignoreerrors hides the reason of a failure; the capture keeps it
+                capture = YtdlpErrorCapture(logger)
+                opts['logger'] = capture
 
                 logger.info(f"Attempt {attempt_num}/{len(fallback_attempts)}: Trying {attempt['description']} - {attempt['url']}")
 
@@ -861,7 +1168,10 @@ class VideoDownloadService:
                     info = ydl.extract_info(attempt['url'], download=False)
 
                     if not info:
-                        logger.warning(f"Attempt {attempt_num}: No info returned")
+                        logger.warning(f"Attempt {attempt_num}: No info returned - {' | '.join(capture.errors)}")
+                        if is_connection_failure(capture.errors):
+                            failure = YOUTUBE_UNREACHABLE
+                            break
                         continue
                     
                     # Log extraction details
@@ -903,6 +1213,7 @@ class VideoDownloadService:
                             'webpage_url': entry.get('webpage_url') or entry.get('url') or f"https://www.youtube.com/watch?v={video_id}",
                             'channel': entry.get('channel') or entry.get('uploader'),
                             'channel_id': entry.get('channel_id') or channel_id,
+                            'live_status': entry.get('live_status'),
                         }
 
                         # Validate video info
@@ -918,9 +1229,20 @@ class VideoDownloadService:
                     # Check if we got suspiciously few videos compared to what we requested
                     # If we asked for 10 videos but only got 1-2, try the next fallback method
                     # This handles cases where the uploads playlist (UC→UU) is broken/incomplete
-                    if len(videos) > 0 and len(videos) < max(3, limit // 3):
+                    # Capped at limit: a full answer to a limit of 1 or 2 is not suspicious
+                    if len(videos) > 0 and len(videos) < min(limit, max(3, limit // 3)):
                         logger.warning(f"Got only {len(videos)}/{limit} videos, trying next fallback method")
+                        # Keep it: the channel may really have only this many videos
+                        if len(videos) > len(best_videos):
+                            best_videos = videos
+                        if attempt['description'] != 'uploads playlist':
+                            channel_answered = True
                         continue  # Try next fallback method
+
+                    # Channels with several tabs (Videos/Shorts/Live) list the tabs here, not
+                    # videos: keep the short list instead of reporting an empty channel
+                    if not videos and best_videos:
+                        break
 
                     # Success! Return even if videos list is empty (valid channel with no videos)
                     if videos:
@@ -938,6 +1260,8 @@ class VideoDownloadService:
                 
                 # Check for permanent errors that shouldn't be retried
                 if any(msg in error_msg.lower() for msg in ["private", "does not exist", "unavailable"]):
+                    if best_videos:
+                        break  # The channel already gave us videos, so it isn't gone
                     return False, [], f"Channel error: {error_msg}"
                 
                 # Continue to next fallback for other errors
@@ -947,9 +1271,13 @@ class VideoDownloadService:
                 logger.warning(f"Attempt {attempt_num}: Unexpected error - {str(e)}")
                 continue
         
+        if best_videos:
+            logger.info(f"Discovery complete: Found {len(best_videos)} videos (fewer than the limit of {limit})")
+            return True, best_videos, None
+
         # All fallbacks failed
-        logger.error("All extraction attempts failed")
-        return False, [], "Could not extract videos using any method"
+        logger.error(f"Video discovery failed: {failure}")
+        return False, [], failure
     
     def format_for_quality(self, quality_preset: Optional[str]) -> str:
         """
@@ -975,6 +1303,7 @@ class VideoDownloadService:
         Download a single video, retrying transient failures within the run.
 
         Wraps download_video with the per-video retry policy:
+        - If parallel fragments failed: once more right away, one at a time
         - Up to WITHIN_RUN_RETRIES extra attempts for retryable errors
           (network/timeout/rate-limit), with a short backoff between attempts
         - On success: resets the record's retry_count so future failures
@@ -996,7 +1325,15 @@ class VideoDownloadService:
 
         success, error = False, None
         for attempt in range(1, attempts + 1):
-            success, error = self.download_video(video_info, channel, db)
+            success, error = self._download_exclusively(video_info, channel, db)
+
+            if video_id in self._parallel_failed_videos:
+                # Parallel requests may be the cause, whatever the error says, so
+                # this doesn't count as an attempt. It can only happen once per
+                # video: after a failure, download_video never goes parallel.
+                self._parallel_failed_videos.discard(video_id)
+                logger.warning(f"Retrying video {video_id} one fragment at a time: {error}")
+                success, error = self._download_exclusively(video_info, channel, db)
 
             if success or not is_retryable_error(error):
                 break
@@ -1008,16 +1345,77 @@ class VideoDownloadService:
                 )
                 time.sleep(self.RETRY_BACKOFF_SECONDS)
 
+        if error == self.HANDLED_ELSEWHERE:
+            return success, error  # The record and the temp files belong to the other run
+
+        if not success:
+            # Out of attempts for this run: a video that never succeeds must not
+            # leave up to its full size in the temp folder
+            try:
+                self._discard_fragment_resume_state(video_id, include_finished=True)
+            except OSError as e:
+                logger.warning(f"Could not clean up temp fragments of video {video_id}: {e}")
+
         # Update the retry budget on the download record
         download = db.query(Download).filter(
             Download.video_id == video_id,
             Download.channel_id == channel.id
         ).first()
-        if download:
+        if download and error != self.UNFINISHED_LIVE_MESSAGE:
             download.retry_count = 0 if success else download.retry_count + 1
             db.commit()
 
         return success, error
+
+    def _download_exclusively(self, video_info: Dict, channel: Channel, db: Session) -> Tuple[bool, Optional[str]]:
+        """
+        Call download_video, unless another run is downloading the same video.
+
+        While that run copies the video to the library, its file looks exactly like
+        one that a killed app left behind, and must not be removed.
+        """
+        video_id, this_call = video_info['id'], object()
+        if self._videos_in_progress.setdefault(video_id, this_call) is not this_call:
+            return False, self.HANDLED_ELSEWHERE
+        try:
+            self._remove_cut_off_copy(video_id)
+            return self.download_video(video_info, channel, db)
+        finally:
+            del self._videos_in_progress[video_id]
+
+    def _remove_cut_off_copy(self, video_id: str):
+        """
+        Remove the library file of a video if the app was killed while copying it there.
+
+        yt-dlp copies a finished video from temp to the library and then deletes the temp
+        file. After a kill in between it would accept the cut-off file as complete. Without
+        that file it copies the finished one again. Nothing can get lost: the file is only
+        removed if the temp file contains all of it, and more.
+        """
+        for root, dirs, files in os.walk(self.temp_path):
+            for filename in files:
+                if f"[{video_id}]" not in filename or not filename.lower().endswith(self.VIDEO_EXTENSIONS):
+                    continue
+                finished = os.path.join(root, filename)
+                copy = os.path.join(self.media_path, os.path.relpath(finished, self.temp_path))
+                try:
+                    if self._is_beginning_of(copy, finished):
+                        os.remove(copy)
+                        logger.warning(f"Removed a copy that was cut off by a restart: {copy}")
+                except OSError as e:
+                    logger.warning(f"Could not check for a cut-off copy of {video_id}: {e}")
+
+    def _is_beginning_of(self, path: str, longer_path: str) -> bool:
+        """Whether a file is shorter than another one and has the same content up to its end."""
+        if not os.path.isfile(path) or os.path.islink(path) or os.path.islink(longer_path):
+            return False
+        if os.path.getsize(path) >= os.path.getsize(longer_path):
+            return False
+        with open(path, 'rb') as file, open(longer_path, 'rb') as longer_file:
+            while chunk := file.read(1024 * 1024):
+                if longer_file.read(len(chunk)) != chunk:
+                    return False
+        return True
 
     def download_video(self, video_info: Dict, channel: Channel, db: Session) -> Tuple[bool, Optional[str]]:
         """
@@ -1036,23 +1434,50 @@ class VideoDownloadService:
         """
         video_id = video_info['id']
         video_title = video_info['title']
-        
+        parallel = False
+        fragment_progress = []
+
         try:
             # Check if download record already exists
-            existing_download = db.query(Download).filter(
-                Download.video_id == video_id,
-                Download.channel_id == channel.id
-            ).first()
+            existing_download = db.query(Download).filter(Download.video_id == video_id).first()
+            taken_over = None
+            if existing_download and existing_download.channel_id != channel.id:
+                if not self._can_take_over(existing_download, channel, db):
+                    return False, self.HANDLED_ELSEWHERE
+                taken_over, existing_download = existing_download, None
             
-            if existing_download and existing_download.status == 'completed':
+            self._raise_if_stopping()
+            if existing_download and existing_download.status == 'completed' and existing_download.file_exists:
                 logger.info(f"Video {video_id} already downloaded successfully")
                 return True, None
             
+            # After a failure, fetch fragments one at a time: if parallel requests
+            # caused it (rate limiting), the retry must not repeat the mistake
+            parallel = (
+                self._parallel_failures < self.MAX_PARALLEL_FAILURES
+                and not (existing_download and existing_download.status == 'failed')
+            )
+
             # Create or update download record
+            previous_state = existing_download and (existing_download.status, existing_download.error_message)
             if existing_download:
                 download = existing_download
                 download.status = 'downloading'
                 download.error_message = None
+            elif taken_over:
+                # Change the record in place, so that one commit moves it completely or not
+                # at all. The upload date stays: it decides who may take the video over.
+                download = taken_over
+                download.channel_id = channel.id
+                download.status = 'downloading'
+                download.error_message = None
+                download.retry_count = 0
+                download.file_exists = False
+                download.file_path = None
+                download.file_size = None
+                download.deleted_at = None
+                download.completed_at = None
+                download.created_at = utc_now()
             else:
                 # Note: upload_date from flat extraction is usually NULL/None
                 # We'll populate it from .info.json after download completes
@@ -1066,24 +1491,47 @@ class VideoDownloadService:
                 )
                 db.add(download)
             
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                # A run in another session recorded the video since the check above
+                db.rollback()
+                logger.info(f"Skipping {video_title} ({video_id}): {self.HANDLED_ELSEWHERE}")
+                return False, self.HANDLED_ELSEWHERE
 
             # Configure yt-dlp for this specific video
             opts = self.download_opts.copy()
             # Apply the channel's quality preset (US-015); unknown presets
             # fall back to 'best' with a warning rather than failing
             opts['format'] = self.format_for_quality(channel.quality_preset)
+            if not parallel:
+                opts['concurrent_fragment_downloads'] = 1
             # Real-time progress reporting (US-010): register with the
             # progress store and stream yt-dlp progress into it
             download_progress_store.start(video_id, channel.id, channel.name, video_title)
-            opts['progress_hooks'] = [download_progress_store.make_progress_hook(video_id)]
+            opts['progress_hooks'] = [
+                download_progress_store.make_progress_hook(video_id),
+                lambda d: fragment_progress.append(True) if d.get('fragment_count') and not fragment_progress else None,
+            ]
             # Capture yt-dlp's real error output. Because ignoreerrors=True makes
             # yt-dlp swallow failures (so one bad video doesn't abort the run),
             # the actual reason is otherwise lost. Routing yt-dlp through this
             # logger lets us translate the failure into a friendly message below.
             error_capture = YtdlpErrorCapture(logger)
             opts['logger'] = error_capture
+
+            # Safety net for streams that the channel listing did not flag as live
+            unfinished_live = []
+
+            def skip_unfinished_live(info, *, incomplete):
+                if info.get('live_status') in self.UNFINISHED_LIVE_STATUSES:
+                    unfinished_live.append(info['live_status'])
+                    return self.UNFINISHED_LIVE_MESSAGE
+                return None
+
+            opts['match_filter'] = skip_unfinished_live
             video_url = f"https://www.youtube.com/watch?v={video_id}"
+            opts['progress_hooks'].append(lambda _: self._raise_if_stopping())
 
             # Verify the cookie file referenced in options is still present on disk
             # (it can be deleted/rotated between service startup and download time)
@@ -1093,26 +1541,35 @@ class VideoDownloadService:
             elif cookie_in_opts:
                 logger.debug(f"Using cookie file for download: {cookie_in_opts}")
 
+            final_paths = []  # Filled by yt-dlp once the finished video is in the library
+            opts['post_hooks'] = [final_paths.append]
+
             logger.info(f"Starting download: {video_title} ({video_id})")
-            
+            self._discard_fragment_resume_state(video_id)
+
             with yt_dlp.YoutubeDL(opts) as ydl:
                 # Download the video
-                ydl.download([video_url])
+                # A failed record whose file is on disk only needs recording. The upload date
+                # is required because cleanup deletes videos without one first.
+                on_disk = self._find_channel_video(video_id, channel, self.media_path) if existing_download else None
+                if not (on_disk and self.extract_upload_date_from_info_json(on_disk)):
+                    ydl.download([video_url])
 
                 # CRITICAL: With ignoreerrors=True, yt-dlp doesn't throw exceptions on failure
                 # We MUST verify the file actually exists on disk before marking as successful
 
-                # Build channel directory path for verification
-                channel_dir = channel_dir_name(channel)
-                channel_dir_path = os.path.join(self.media_path, channel_dir)
-
                 # Verify download by finding the actual video file on disk
-                video_file_path = self._find_video_file_path(video_id, channel_dir_path)
+                video_file_path = self._find_channel_video(video_id, channel, self.media_path)
+
+                # yt-dlp puts a collaboration into the folder of its host channel
+                if not video_file_path and final_paths and self._is_in_own_library_folder(video_id, final_paths[-1]):
+                    video_file_path = final_paths[-1]
 
                 if video_file_path and os.path.exists(video_file_path):
                     # SUCCESS: Video file exists on disk
                     download.status = 'completed'
                     download.file_exists = True
+                    download.deleted_at = None  # Else cleanup would not count a re-downloaded video
                     download.file_path = video_file_path
                     download.file_size = os.path.getsize(video_file_path)
 
@@ -1189,6 +1646,16 @@ class VideoDownloadService:
 
                     logger.info(f"Successfully downloaded: {video_title} → {video_file_path}")
                     return True, None
+                elif unfinished_live:
+                    # Not a failure: leave no trace, so a later run handles it like a new video
+                    if previous_state:
+                        download.status, download.error_message = previous_state
+                    else:
+                        db.delete(download)
+                    db.commit()
+
+                    logger.info(f"Skipped {video_title} ({video_id}): {unfinished_live[0]}")
+                    return False, self.UNFINISHED_LIVE_MESSAGE
                 else:
                     # FAILURE: yt-dlp completed but no video file found
                     # This happens when yt-dlp encounters errors but doesn't throw (ignoreerrors=True)
@@ -1231,11 +1698,25 @@ class VideoDownloadService:
 
             return False, error_msg
             
+        except yt_dlp.utils.DownloadCancelled:
+            if 'download' in locals():
+                logger.info(f"Download interrupted by shutdown: {video_title} ({video_id})")
+                download.status = 'failed'
+                download.file_exists = False
+                download.error_message = INTERRUPTED_ERROR
+                db.commit()
+
+            # Ends the whole run. As an ordinary failure it would cost the video
+            # one of its automatic retries, the job would go on with the next
+            # channel, and the user would get a failure notification.
+            raise asyncio.CancelledError(INTERRUPTED_ERROR)
+
         except Exception as e:
             # Deliberately NOT run through friendly_download_error(): that
             # translator is tuned for yt-dlp's failure vocabulary, whereas this
             # branch catches unexpected non-yt-dlp errors (bugs, I/O, DB) whose
             # raw text is more useful verbatim for debugging.
+            db.rollback()  # After a failed statement the session is unusable until then
             error_msg = str(e)
             logger.error(f"Unexpected error downloading {video_title} ({video_id}): {error_msg}")
 
@@ -1250,6 +1731,14 @@ class VideoDownloadService:
             # Always clear from the active-progress display, on every exit
             # path (no-op when the download never registered)
             download_progress_store.finish(video_id)
+            # Single-file downloads never go parallel, so their failures don't
+            # count. No progress but a .ytdl file: not one fragment succeeded.
+            if parallel and 'download' in locals() and download.status == 'failed' and (
+                    fragment_progress or any(Path(self.temp_path).rglob(f"*[[]{video_id}]*.ytdl"))):
+                self._parallel_failures += 1
+                self._parallel_failed_videos.add(video_id)
+                if self._parallel_failures == self.MAX_PARALLEL_FAILURES:
+                    logger.warning("Parallel fragment downloads failed too often: turned off until the next restart")
     
     def process_channel_downloads(self, channel: Channel, db: Session) -> Tuple[bool, int, Optional[str]]:
         """
@@ -1267,7 +1756,13 @@ class VideoDownloadService:
 
         Returns:
             Tuple of (success, videos_downloaded, error_message)
+
+        Raises:
+            asyncio.CancelledError: If the app is shutting down
         """
+        if self._stopping.is_set():
+            raise asyncio.CancelledError(INTERRUPTED_ERROR)
+
         logger.info(f"Starting download process for '{channel.name}' (limit: {channel.limit})")
 
         if not channel.enabled:
@@ -1286,6 +1781,7 @@ class VideoDownloadService:
         db.add(history)
         db.commit()
         
+        self._running_threads.add(threading.get_ident())
         try:
             # Get recent videos using flat-playlist approach with channel ID
             success, videos, error = self.get_recent_videos(channel.url, channel.limit, channel.channel_id)
@@ -1296,6 +1792,9 @@ class VideoDownloadService:
                 history.completed_at = utc_now()
                 db.commit()
                 return False, 0, error
+
+            # Cleanup needs these: a missing upload date must not make them look old
+            channel.listed_video_ids = {video['id'] for video in videos}
 
             history.videos_found = len(videos)
             db.commit()
@@ -1322,14 +1821,23 @@ class VideoDownloadService:
             logger.info(f"Checking which videos are new...")
             new_videos = []
             existing_videos = []
+            taken_over = []  # Downloaded last, when it is known what else the channel keeps
 
             for video_info in videos:
+                # Skipped here and not in get_recent_videos, where a shorter list
+                # would look like a broken listing and trigger the fallbacks
+                if video_info.get('live_status') in self.UNFINISHED_LIVE_STATUSES:
+                    logger.info(f"Skipping {video_info['title']} ({video_info['id']}): {video_info['live_status']}")
+                    continue
+
                 should_download, existing_download = self.should_download_video(video_info['id'], channel, db)
 
                 if should_download:
-                    new_videos.append(video_info)
+                    is_taken_over = existing_download and existing_download.channel_id != channel.id
+                    (taken_over if is_taken_over else new_videos).append(video_info)
                 else:
                     existing_videos.append(video_info)
+            new_videos += taken_over
 
             # Log clear summary of what will happen
             if new_videos:
@@ -1347,11 +1855,43 @@ class VideoDownloadService:
             downloaded_count = 0
             skipped_count = len(existing_videos)  # Already counted existing videos
 
+            # Videos we had before come last, so they never delay a new one
+            redownload_ids = {row.video_id for row in db.query(Download.video_id).filter(
+                Download.video_id.in_([video['id'] for video in new_videos]),
+                (Download.status == 'completed') | Download.completed_at.isnot(None) | Download.deleted_at.isnot(None)
+            ).all()}
+            new_videos.sort(key=lambda video: video['id'] in redownload_ids)
+            redownload_count = 0
+
             logger.info(f"Processing {len(new_videos)} new video(s) for download")
 
             # Download only NEW videos (already filtered above)
             for idx, video_info in enumerate(new_videos, 1):
                 video_title_short = video_info['title'][:50] + '...' if len(video_info['title']) > 50 else video_info['title']
+
+                # Videos downloaded earlier in this run may have filled the channel
+                existing_download = db.query(Download).filter(
+                    Download.video_id == video_info['id'], Download.channel_id == channel.id
+                ).first()
+                if existing_download and self._cleanup_could_delete(existing_download, channel, db):
+                    skipped_count += 1
+                    logger.info(f"  ⏭️  Video {idx}/{len(new_videos)}: SKIPPED (beyond the channel limit) - {video_title_short}")
+                    continue
+
+                if video_info['id'] in redownload_ids:
+                    remaining = len(new_videos) - idx + 1  # Only videos we had before are left
+                    if redownload_count >= self.MAX_REDOWNLOADS_PER_RUN:
+                        logger.info(f"Leaving {remaining} deleted video(s) of '{channel.name}' for the next run")
+                        skipped_count += remaining
+                        break
+                    if not self._has_space_to_redownload(existing_download):
+                        logger.warning(
+                            f"Not downloading {remaining} deleted video(s) of '{channel.name}' again: "
+                            f"the media volume is short of space"
+                        )
+                        skipped_count += remaining
+                        break
+                    redownload_count += 1
 
                 # Download the video (with within-run retry for transient errors)
                 logger.info(f"  ⬇️  Video {idx}/{len(new_videos)}: DOWNLOADING - {video_title_short}")
@@ -1360,6 +1900,8 @@ class VideoDownloadService:
                 if download_success:
                     downloaded_count += 1
                     logger.info(f"  ✅ Video {idx}/{len(new_videos)}: SUCCESS - {video_title_short}")
+                elif download_error == self.HANDLED_ELSEWHERE:
+                    skipped_count += 1
                 else:
                     # Log error but continue with remaining videos
                     logger.warning(f"  ❌ Video {idx}/{len(new_videos)}: FAILED - {video_title_short}: {download_error}")
@@ -1378,7 +1920,19 @@ class VideoDownloadService:
 
             return True, downloaded_count, None
             
+        except asyncio.CancelledError:
+            history.videos_downloaded = downloaded_count
+            history.videos_skipped = skipped_count
+            history.status = 'failed'
+            history.error_message = INTERRUPTED_ERROR
+            history.completed_at = utc_now()
+            db.commit()
+            raise
+
         except Exception as e:
+            # The session is shared by the whole run. Without the rollback, a database
+            # error here would also fail every channel after this one.
+            db.rollback()
             error_msg = str(e)
             logger.error(f"Unexpected error processing channel {channel.name}: {error_msg}")
             
@@ -1389,6 +1943,8 @@ class VideoDownloadService:
             db.commit()
             
             return False, 0, error_msg
+        finally:
+            self._running_threads.discard(threading.get_ident())
     
     def _make_filesystem_safe(self, name: str, max_length: int = 100) -> str:
         """

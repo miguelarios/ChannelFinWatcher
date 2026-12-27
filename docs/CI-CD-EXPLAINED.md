@@ -143,17 +143,35 @@ Downloads your repository code so the workflow can access it.
     push: ${{ github.event_name != 'pull_request' }}
     tags: ${{ steps.meta.outputs.tags }}
     labels: ${{ steps.meta.outputs.labels }}
-    cache-from: type=gha
-    cache-to: type=gha,mode=max
+    cache-from: type=registry,ref=${{ steps.cache.outputs.ref }}
+    cache-to: type=registry,ref=...:buildcache,mode=max  # releases only
+    build-args: YT_DLP_VERSION=${{ steps.ytdlp.outputs.version }}
+    no-cache: ${{ inputs.refresh == true }}
     platforms: linux/amd64,linux/arm64
 ```
 
 **Key features:**
 
 **Caching:**
-- `cache-from: type=gha` - Use cached layers from previous builds
-- `cache-to: type=gha,mode=max` - Save all layers for next build
-- **Result**: First build ~10 minutes, subsequent builds ~2 minutes
+- `cache-from` - Reuse layers from previous builds, stored in GHCR as the
+  `buildcache` tag (it is not a runnable image; don't pull it)
+- `cache-to` with `mode=max` - Save all layers for the next build
+- **Why it matters to users**: a reused layer keeps its digest, so `docker pull`
+  skips it. A release that only changes app code is a download of under 1 MB
+  instead of several hundred. GitHub's own cache (`type=gha`) expires after 7
+  days, and then every layer is rebuilt with a new digest.
+
+**How updates still get in, although layers are reused:**
+- **OS packages, ffmpeg, Node.js, Python**: whenever Docker publishes a new
+  `python:3.11-slim`, the next build rebuilds everything on top of it. That
+  update is a full download.
+- **yt-dlp**: automatic. Each publish asks PyPI for the newest version and
+  rebuilds yt-dlp's own small layer if there is one (a download of about 10 MB).
+  Raising the `yt-dlp[default]>=` floor in `backend/requirements.txt` also works,
+  but re-creates all Python packages (about 53 MB).
+- **Everything, now**: Actions → *Build and Publish Docker Image* → *Run
+  workflow* → tick *refresh*. Use this if the build reports that yt-dlp rejects
+  the installed Node.js version.
 
 **Multi-platform:**
 - Builds once for Intel/AMD processors (`linux/amd64`)
@@ -243,7 +261,16 @@ FROM node:18-alpine AS frontend-builder
 - Removes build tools from final image
 - Results in smaller image size
 
-### Stage 2: Build Backend Dependencies
+### Stage 2: Frontend Runtime Dependencies
+```dockerfile
+FROM node:22-alpine AS frontend-deps
+# Install only the npm packages that `npm start` needs
+```
+**Why separate stage?**
+- The build needs test, lint and compiler packages; running the app does not
+- These packages rarely change, so users rarely download them again
+
+### Stage 3: Build Backend Dependencies
 ```dockerfile
 FROM python:3.11-slim AS backend-builder
 # Install Python packages
@@ -253,13 +280,15 @@ FROM python:3.11-slim AS backend-builder
 - Don't include in final image
 - Keeps final image clean and small
 
-### Stage 3: Final Production Image
+### Stage 4: Final Production Image
 ```dockerfile
 FROM python:3.11-slim
 # Copy compiled artifacts from builders
 # Install only runtime dependencies
 # Use supervisor to run both services
 ```
+**Order matters:** changing a layer re-creates every layer after it, so the
+file goes from rarely changed (system packages) to always changed (app code).
 
 **Size comparison:**
 - Without multi-stage: ~1.5 GB

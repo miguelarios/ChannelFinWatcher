@@ -1,4 +1,6 @@
 """Test configuration and fixtures."""
+import asyncio
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -17,6 +19,14 @@ from main import app
 # - Automatic cleanup after test completion
 # - No test pollution between test runs
 SQLALCHEMY_DATABASE_URL = "sqlite:///:memory:"
+
+
+@pytest.fixture(autouse=True)
+def fresh_nfo_channel_lock(monkeypatch):
+    """Give each test its own lock: an asyncio.Lock that was ever waited for
+    belongs to one event loop, and every test runs in a new loop (the app has one)."""
+    from app.nfo_backfill_service import nfo_backfill_service
+    monkeypatch.setattr(nfo_backfill_service, "channel_lock", asyncio.Lock())
 
 
 @pytest.fixture(scope="function")

@@ -26,7 +26,7 @@ These live in the database (`application_settings` table) and mirror to the
 | `default_video_limit` | `10` | 1–100 | Videos kept per channel, applied to **new** channels. |
 | `default_quality_preset` | `best` | `best`, `2160p`, `1080p`, `720p`, `480p` | Quality applied to **new** channels. |
 | `cron_schedule` | `0 */6 * * *` | 5-field cron (≥5 min interval) | Global download schedule. |
-| `scheduler_enabled` | `true` | bool | Master switch for automatic downloads. |
+| `scheduler_enabled` | `true` | bool | Master switch for automatic downloads, including per-channel schedules. Manual downloads still work when it is off. |
 | `nfo_enabled` | `true` | bool | Generate Jellyfin `.nfo` files during downloads. |
 | `nfo_overwrite_existing` | `false` | bool | Overwrite existing NFO files on regeneration. |
 | `notification_url` | `""` | Apprise URL | Failure notifications; blank disables. See [Notifications](#notifications). |
@@ -87,11 +87,14 @@ Unknown values fall back to `best`. Changes take effect on the next download.
 
 - **Global**: `cron_schedule` runs all channels that have **no** override.
 - **Per-channel**: a `schedule_override` moves that channel onto its own job.
+- **Missed runs**: if the app was off or the system suspended at the due time, the
+  run is made up for once, about a minute after startup or wake-up.
 - Cron is standard 5-field (`minute hour day month weekday`); the minimum
   interval is 5 minutes. The UI validates expressions live and previews the next
   runs (backed by `GET /api/v1/scheduler/validate`).
 - Runs never overlap — a shared lock serializes the global job, per-channel jobs,
-  manual triggers, and reindex.
+  manual triggers, and reindex. Scheduled jobs due at the same time run one after
+  another.
 
 ---
 

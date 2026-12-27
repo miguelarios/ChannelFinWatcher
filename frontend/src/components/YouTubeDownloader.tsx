@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import {
   AlertCircleIcon,
   PlusIcon,
@@ -6,6 +6,7 @@ import {
 import { DownloadResults } from './DownloadResults'
 import { ChannelsList, Channel } from './ChannelsList'
 import { SchedulerStatusWidget } from './SchedulerStatusWidget'
+import { changeCount, forgetViews, recallView, rememberView } from '@/lib/viewCache'
 
 /**
  * Props for YouTubeDownloader component
@@ -44,8 +45,11 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [hasSubmitted, setHasSubmitted] = useState(false)
-  const [channels, setChannels] = useState<Channel[]>([])
+  const [cachedChannels] = useState(() => recallView<Channel[]>('channels'))
+  const [channels, setChannels] = useState<Channel[]>(cachedChannels ?? [])
+  const [channelsLoaded, setChannelsLoaded] = useState(cachedChannels !== null)
   const [selectedChannelId, setSelectedChannelId] = useState<number | null>(null)
+  const [downloadingNewChannel, setDownloadingNewChannel] = useState<Channel | null>(null)
 
   /**
    * Client-side URL validation for basic YouTube URL format checking.
@@ -68,6 +72,11 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
     loadDefaultVideoLimit()
   }, [])
 
+  // Also keeps the user's own changes, which are applied to `channels` directly
+  useEffect(() => {
+    if (channelsLoaded) rememberView('channels', channels)
+  }, [channels, channelsLoaded])
+
   /**
    * Load existing channels from the backend on component initialization.
    *
@@ -75,12 +84,17 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
    * problems (disk nearly full, a missed scheduled run) while the channel
    * API still works, and gating on 'healthy' hid the whole list.
    */
-  const loadChannels = async () => {
+  const loadChannels = async (): Promise<void> => {
     try {
+      const changesBefore = changeCount()
       const channelsResponse = await fetch('/api/v1/channels')
       if (channelsResponse.ok) {
         const channelsData = await channelsResponse.json()
-        setChannels(channelsData.channels || [])
+        if (changesBefore !== changeCount()) return loadChannels()
+        const loaded: Channel[] = channelsData.channels || []
+        // Usually nothing changed since the last visit: do not render the list twice
+        setChannels((shown) => (JSON.stringify(shown) === JSON.stringify(loaded) ? shown : loaded))
+        setChannelsLoaded(true)
       }
     } catch (error) {
       console.error('Failed to load channels:', error)
@@ -188,10 +202,18 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
       if (response.ok) {
         // Channel successfully added
         const newChannel = await response.json()
+        forgetViews()
         setChannels(prevChannels => [...prevChannels, newChannel])
         setSelectedChannelId(newChannel.id)
         setChannelUrl('') // Clear form
-        setSuccess(`Successfully added channel: ${newChannel.name}`)
+
+        // The backend only starts the first download if the metadata was loaded
+        const downloading = newChannel.metadata_status === 'completed'
+        setDownloadingNewChannel(downloading ? newChannel : null)
+        setSuccess(
+          `Successfully added channel: ${newChannel.name}` +
+            (downloading ? '. Its recent videos are being downloaded in the background' : '')
+        )
         
         // Auto-hide success message after 5 seconds
         setTimeout(() => {
@@ -210,21 +232,23 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
     }
   }
 
-  const handleSelectChannel = (channelId: number) => {
+  // ChannelsList is memoized so that typing in the form does not render every
+  // channel again. That needs handlers that stay the same between renders.
+  const handleSelectChannel = useCallback((channelId: number) => {
     setSelectedChannelId(channelId)
-  }
+  }, [])
 
-  const handleRemoveChannel = (channelId: number) => {
+  const handleRemoveChannel = useCallback((channelId: number) => {
+    forgetViews()
     // Only update local state - actual deletion is handled by ChannelsList component
     setChannels(prevChannels => 
       prevChannels.filter(channel => channel.id !== channelId)
     )
-    if (selectedChannelId === channelId) {
-      setSelectedChannelId(null)
-    }
-  }
+    setSelectedChannelId(selectedId => (selectedId === channelId ? null : selectedId))
+  }, [])
 
-  const handleUpdateChannel = (channelId: number, updates: Partial<Channel>) => {
+  const handleUpdateChannel = useCallback((channelId: number, updates: Partial<Channel>) => {
+    forgetViews()
     setChannels(prevChannels =>
       prevChannels.map(channel =>
         channel.id === channelId
@@ -232,12 +256,15 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
           : channel
       )
     )
-  }
+  }, [])
 
   return (
     <div className="space-y-6 max-w-3xl mx-auto">
       {/* Scheduler Status Widget (Story 007 - FE-002) */}
-      <SchedulerStatusWidget onNavigateToSettings={onNavigateToSettings} />
+      <SchedulerStatusWidget
+        hasChannels={!channelsLoaded || channels.some((channel) => channel.enabled)}
+        onNavigateToSettings={onNavigateToSettings}
+      />
 
       {/* Main Channel Management Card */}
       <div className="bg-white rounded-lg shadow-md p-6">
@@ -379,6 +406,7 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
           <ChannelsList
             channels={channels}
             selectedChannelId={selectedChannelId}
+            newChannel={downloadingNewChannel}
             onSelectChannel={handleSelectChannel}
             onRemoveChannel={handleRemoveChannel}
             onUpdateChannel={handleUpdateChannel}

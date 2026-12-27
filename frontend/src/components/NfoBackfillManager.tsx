@@ -1,11 +1,10 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { AlertCircle, CheckCircle, Play, Pause, X, FileText, Loader } from 'lucide-react'
 
 /**
  * Interface for NFO backfill needed response from API.
  */
 interface BackfillNeededResponse {
-  backfill_needed: boolean
   channels_needing_backfill: number
 }
 
@@ -13,16 +12,15 @@ interface BackfillNeededResponse {
  * Interface for NFO backfill status response from API.
  */
 interface BackfillStatus {
-  is_running: boolean
-  is_paused: boolean
+  running: boolean // false while paused, once the current channel is done
+  paused: boolean
   total_channels: number
-  processed_channels: number
+  channels_processed: number
   current_channel_name: string | null
   files_created: number
-  files_updated: number
+  files_skipped: number
   files_failed: number
   started_at: string | null
-  completed_at: string | null
 }
 
 /**
@@ -54,6 +52,9 @@ export function NfoBackfillManager() {
   const [loading, setLoading] = useState<boolean>(true)
   const [error, setError] = useState<string>('')
   const [success, setSuccess] = useState<string>('')
+  // Whether an unfinished backfill was seen, so that its end is announced once.
+  // The API keeps the numbers of the last one until the app restarts.
+  const sawActiveBackfill = useRef<boolean>(false)
 
   /**
    * Check if backfill is needed on component mount.
@@ -67,12 +68,13 @@ export function NfoBackfillManager() {
       }
 
       const data: BackfillNeededResponse = await response.json()
-      setBackfillNeeded(data.backfill_needed)
+      const needed = data.channels_needing_backfill > 0
+      setBackfillNeeded(needed)
       setChannelsNeeded(data.channels_needing_backfill)
 
       // Check if user has dismissed the banner before
       const dismissed = localStorage.getItem('nfo_backfill_dismissed')
-      if (dismissed === 'true' && !data.backfill_needed) {
+      if (dismissed === 'true' && !needed) {
         // Clear dismissal if backfill is no longer needed
         localStorage.removeItem('nfo_backfill_dismissed')
       }
@@ -100,11 +102,20 @@ export function NfoBackfillManager() {
       const data: BackfillStatus = await response.json()
       setBackfillStatus(data)
 
-      // If backfill completed, show success message and refresh needed status
-      if (data.completed_at && !data.is_running) {
-        setSuccess(
-          `NFO backfill complete: ${data.total_channels} channels, ${data.files_created} files created`
-        )
+      // If backfill ended, show the result and refresh needed status
+      if (data.running || data.paused) {
+        sawActiveBackfill.current = true
+      } else if (sawActiveBackfill.current) {
+        sawActiveBackfill.current = false
+        if (data.channels_processed < data.total_channels) {
+          setError(
+            `NFO backfill stopped after ${data.channels_processed} of ${data.total_channels} channels. Check the logs for details.`
+          )
+        } else {
+          setSuccess(
+            `NFO backfill complete: ${data.total_channels} channels, ${data.files_created} files created`
+          )
+        }
         // Refresh backfill needed status
         await checkBackfillNeeded()
 
@@ -135,7 +146,8 @@ export function NfoBackfillManager() {
         throw new Error(errorData.detail || 'Failed to start backfill')
       }
 
-      // Immediately fetch status to show progress
+      // Immediately fetch status to show progress (a small backfill is already done)
+      sawActiveBackfill.current = true
       await fetchBackfillStatus()
 
     } catch (err) {
@@ -208,7 +220,7 @@ export function NfoBackfillManager() {
 
   // Poll for status updates while backfill is running
   useEffect(() => {
-    if (!backfillStatus?.is_running) {
+    if (!backfillStatus?.running) {
       return
     }
 
@@ -217,7 +229,7 @@ export function NfoBackfillManager() {
     }, 2000) // Poll every 2 seconds
 
     return () => clearInterval(interval)
-  }, [backfillStatus?.is_running])
+  }, [backfillStatus?.running])
 
   if (loading) {
     return null // Don't show anything while loading initial state
@@ -225,13 +237,15 @@ export function NfoBackfillManager() {
 
   // Calculate progress percentage
   const progressPercentage = backfillStatus && backfillStatus.total_channels > 0
-    ? Math.round((backfillStatus.processed_channels / backfillStatus.total_channels) * 100)
+    ? Math.round((backfillStatus.channels_processed / backfillStatus.total_channels) * 100)
     : 0
+
+  const isActive = backfillStatus?.running || backfillStatus?.paused
 
   return (
     <div className="space-y-4">
       {/* Backfill Needed Banner */}
-      {backfillNeeded && !bannerDismissed && !backfillStatus?.is_running && (
+      {backfillNeeded && !bannerDismissed && !isActive && (
         <div className="bg-yellow-50 border border-yellow-300 rounded-md p-4">
           <div className="flex items-start">
             <AlertCircle className="h-5 w-5 text-yellow-600 mr-3 mt-0.5 flex-shrink-0" />
@@ -296,7 +310,7 @@ export function NfoBackfillManager() {
       )}
 
       {/* Backfill Progress Indicator */}
-      {backfillStatus?.is_running && (
+      {backfillStatus && isActive && (
         <div className="bg-blue-50 border border-blue-300 rounded-md p-4">
           <div className="space-y-3">
             {/* Header with controls */}
@@ -308,7 +322,7 @@ export function NfoBackfillManager() {
                 </span>
               </div>
               <div className="flex items-center space-x-2">
-                {backfillStatus.is_paused ? (
+                {backfillStatus.paused ? (
                   <button
                     onClick={resumeBackfill}
                     className="inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-md text-blue-900 bg-blue-200 hover:bg-blue-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
@@ -340,7 +354,7 @@ export function NfoBackfillManager() {
             <div className="text-xs text-blue-800 space-y-1">
               <div className="flex justify-between">
                 <span>
-                  Channel {backfillStatus.processed_channels} of {backfillStatus.total_channels}
+                  Channel {backfillStatus.channels_processed} of {backfillStatus.total_channels}
                 </span>
                 <span>{progressPercentage}%</span>
               </div>
@@ -350,7 +364,7 @@ export function NfoBackfillManager() {
                   <span className="font-medium">{backfillStatus.current_channel_name}</span>
                 </div>
               )}
-              {backfillStatus.is_paused && (
+              {backfillStatus.paused && (
                 <div className="text-yellow-700 font-medium">
                   Paused - Click Resume to continue
                 </div>
@@ -364,8 +378,8 @@ export function NfoBackfillManager() {
                 <span className="font-medium text-blue-900">{backfillStatus.files_created}</span>
               </div>
               <div>
-                <span className="text-blue-600">Updated:</span>{' '}
-                <span className="font-medium text-blue-900">{backfillStatus.files_updated}</span>
+                <span className="text-blue-600">Skipped:</span>{' '}
+                <span className="font-medium text-blue-900">{backfillStatus.files_skipped}</span>
               </div>
               <div>
                 <span className="text-blue-600">Failed:</span>{' '}

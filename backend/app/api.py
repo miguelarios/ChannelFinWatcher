@@ -8,18 +8,19 @@ import logging
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.database import get_db
 from app.config import get_settings
 from app.models import Channel, Download, DownloadHistory, ApplicationSettings
-from app.overlap_prevention import scheduler_lock, JobAlreadyRunningError
+from app.overlap_prevention import scheduler_lock, media_delete_lock, JobAlreadyRunningError
 from app.youtube_service import youtube_service
 from app.metadata_service import metadata_service
 from app.video_download_service import video_download_service
 from app.scheduled_download_job import cleanup_old_videos
+from app.nfo_backfill_service import waits_for_nfo_writes
 from app.utils import update_channel_in_yaml, remove_channel_from_yaml, sync_setting_to_yaml, get_default_video_limit as get_default_limit_setting, get_default_quality_preset, channel_dir_name
 from app.time_utils import utc_now, utc_from_timestamp
 from app.schemas import (
@@ -135,6 +136,8 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
     2. Extracts channel metadata using yt-dlp (without downloading videos)
     3. Checks for duplicate channels using YouTube's channel_id
     4. Stores the channel in the database for future monitoring
+    5. Starts downloading the recent videos in the background: the response does
+       not wait for them (see manual_pending in GET /downloads/active)
     
     Args:
         channel: Channel creation data including URL and monitoring settings
@@ -156,6 +159,8 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
             "quality_preset": "best"
         }
     """
+    from app import background_downloads
+
     # Validate custom schedule before doing any expensive work
     channel.schedule_override = _normalize_schedule_override(channel.schedule_override)
 
@@ -197,8 +202,17 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
         channel_quality = get_default_quality_preset(db)
         logger.info(f"Applied default quality preset '{channel_quality}' to new channel: {channel_info['name']}")
 
+    # SQLite would reuse the id of the newest channel once that is deleted. Its
+    # download may still be running then, and this channel would be mistaken for
+    # it. So skip every id that has a download history.
+    last_id = max(
+        db.query(func.max(Channel.id)).scalar() or 0,
+        db.query(func.max(DownloadHistory.channel_id)).scalar() or 0,
+    )
+
     # Create new channel record with extracted YouTube metadata
     db_channel = Channel(
+        id=last_id + 1,
         url=normalized_url,                              # Normalized URL for consistency
         channel_id=channel_info['channel_id'],           # YouTube's unique channel identifier
         name=channel_info['name'],                       # Channel name extracted from YouTube
@@ -229,36 +243,20 @@ async def create_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
     # Process complete channel metadata including directory creation and image
     # downloads (blocking network/disk I/O → worker thread)
     metadata_success, metadata_errors = await asyncio.to_thread(
-        metadata_service.process_channel_metadata, db, db_channel, normalized_url
+        metadata_service.process_channel_metadata, db, db_channel, normalized_url, channel_info
     )
     
     if not metadata_success:
         logger.warning(f"Metadata processing failed for channel {db_channel.id}: {metadata_errors}")
         # Channel was created successfully, metadata processing is supplementary
         # Don't fail the API call, but log the warnings
-    else:
+    elif db_channel.enabled:
         # === VIDEO DOWNLOADS (Story 005) ===
-        # After successful metadata extraction, automatically start downloading recent videos
-        logger.info(f"🚀 API: Triggering initial video downloads for new channel: {db_channel.name}")
-        logger.info(f"📝 API: Channel details - ID: {db_channel.id}, URL: {db_channel.url}, channel_id: {db_channel.channel_id}, limit: {db_channel.limit}")
-        try:
-            logger.info(f"🔄 API: Calling video_download_service.process_channel_downloads()...")
-            # Worker thread: initial downloads can take minutes of blocking yt-dlp work
-            download_success, videos_downloaded, download_error = await asyncio.to_thread(
-                video_download_service.process_channel_downloads, db_channel, db
-            )
-            logger.info(f"✅ API: process_channel_downloads() returned - success: {download_success}, count: {videos_downloaded}, error: {download_error}")
-            if download_success:
-                logger.info(f"✅ API: Initial download completed for {db_channel.name}: {videos_downloaded} videos downloaded")
-            else:
-                logger.warning(f"⚠️  API: Initial download failed for {db_channel.name}: {download_error}")
-                # Don't fail channel creation if initial downloads fail
-        except Exception as e:
-            logger.error(f"❌ API: Unexpected error during initial downloads for {db_channel.name}: {e}")
-            import traceback
-            logger.error(f"Stack trace: {traceback.format_exc()}")
-            # Don't fail channel creation if downloads encounter errors
-    
+        # Only registered here, the background worker downloads the videos: that
+        # takes minutes, and the web UI's proxy gives up on a request after two
+        logger.info(f"Starting initial video downloads in the background for new channel: {db_channel.name}")
+        background_downloads.start(db, db_channel.id, scheduler_running=False)
+
     # Sync to YAML configuration
     try:
         channel_dict = {
@@ -495,6 +493,13 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         # Find all video files on disk
         video_ids_on_disk = set()
         if media_path and os.path.exists(media_path):
+            # Load the channel's rows once: a video has ~5 files on disk, and a
+            # query per file adds up on large channels
+            known_downloads = {
+                d.video_id: d
+                for d in db.query(Download).filter(Download.channel_id == channel.id)
+            }
+
             for root, dirs, files in os.walk(media_path):
                 for file in files:
                     # Skip partial downloads
@@ -507,12 +512,22 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
                         video_id = match.group(1)
                         video_ids_on_disk.add(video_id)
                         
+                        is_sidecar = file.endswith(video_download_service.SIDECAR_EXTENSIONS)
+
                         # Check if we have a record
-                        download = db.query(Download).filter(
-                            Download.video_id == video_id,
-                            Download.channel_id == channel.id
-                        ).first()
+                        download = known_downloads.get(video_id)
+                        if download is None and not is_sidecar:
+                            # Downloads can run during a reindex, so this row may
+                            # be newer than known_downloads. Adding it a second
+                            # time would fail the whole reindex at commit.
+                            download = db.query(Download).filter(
+                                Download.video_id == video_id,
+                                Download.channel_id == channel.id
+                            ).first()
                         
+                        if not download and db.query(Download.id).filter(Download.video_id == video_id).first():
+                            continue  # A collaboration that is recorded under another channel
+
                         if download:
                             if not download.file_exists:
                                 download.file_exists = True
@@ -531,7 +546,8 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
                             try:
                                 # Extract metadata (.info.json + embedded fallback)
                                 video_file_path = os.path.join(root, file)
-                                metadata = video_download_service.extract_video_metadata(video_file_path)
+                                # Sidecars never yield any, so don't spawn ffprobe for them
+                                metadata = None if is_sidecar else video_download_service.extract_video_metadata(video_file_path)
 
                                 if metadata and metadata.get('title'):
                                     # Create DB record with real metadata
@@ -563,7 +579,9 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         
         for download in db_downloads:
             if download.video_id not in video_ids_on_disk:
-                if download.file_exists:
+                # The channel can have a second folder that was not scanned (see
+                # _find_channel_video), so also check the recorded file itself
+                if download.file_exists and not (download.file_path and os.path.exists(download.file_path)):
                     download.file_exists = False
                     stats["missing"] += 1
         
@@ -582,7 +600,61 @@ def _reindex_channel_media(channel: Channel, settings, db: Session) -> dict:
         )
 
 
+def _find_channel_media_dir(
+    directory_path: Optional[str], youtube_channel_id: str, media_dir: str
+) -> Optional[str]:
+    """
+    Locate a channel's media directory: the stored path, else a directory search.
+
+    Blocking disk access; run in a worker thread.
+    """
+    # Method 1: Try database-stored directory path
+    if directory_path and os.path.exists(directory_path):
+        logger.info(f"Using stored directory path: {directory_path}")
+        return directory_path
+
+    # Method 2: Fallback directory search
+    for directory in glob.glob(os.path.join(media_dir, '*/')):
+        if youtube_channel_id in os.path.basename(directory.rstrip('/')):
+            media_path = directory.rstrip('/')
+            logger.info(f"Found media directory: {media_path}")
+            return media_path
+
+    return None
+
+
+def _delete_channel_media(media_path: str, media_dir: str, channel_id: int) -> tuple[bool, int]:
+    """
+    Delete a channel's media directory, refusing any path outside media_dir.
+
+    Blocking disk access (seconds on a NAS); run in a worker thread. Failures
+    are logged, not raised, so the channel itself can still be removed.
+
+    Returns:
+        Tuple of (media_deleted, files_deleted)
+    """
+    files_deleted = 0
+    try:
+        if not os.path.exists(media_path):
+            return False, 0
+        # Safety check - ensure we're only deleting within media directory
+        media_path = os.path.abspath(media_path)
+        media_root = os.path.abspath(media_dir)
+        # Use commonpath for safer validation
+        if os.path.commonpath([media_path, media_root]) == media_root and media_path != media_root:
+            # Count files before deletion
+            for root, dirs, files in os.walk(media_path):
+                files_deleted += len(files)
+            shutil.rmtree(media_path)
+            logger.info(f"Deleted {files_deleted} files from {media_path}")
+            return True, files_deleted
+    except Exception as e:
+        logger.warning(f"Failed to delete media for channel {channel_id}: {e}")
+    return False, 0
+
+
 @router.delete("/channels/{channel_id}")
+@waits_for_nfo_writes
 async def delete_channel(
     channel_id: int, 
     delete_media: bool = False,
@@ -599,6 +671,14 @@ async def delete_channel(
     Returns:
         dict: Deletion status with media deletion summary
     """
+    # The lookup is inside the lock so that a second delete of the same channel
+    # waits for the first one and then gets a clean 404.
+    async with media_delete_lock:
+        return await _delete_channel_locked(channel_id, delete_media, db)
+
+
+async def _delete_channel_locked(channel_id: int, delete_media: bool, db: Session) -> dict:
+    """Body of delete_channel; the caller must hold media_delete_lock."""
     channel = db.query(Channel).filter(Channel.id == channel_id).first()
     if not channel:
         raise HTTPException(status_code=404, detail="Channel not found")
@@ -609,43 +689,20 @@ async def delete_channel(
     channel_name = channel.name
     channel_url = channel.url
     
-    # Find channel media directory - first try stored path, then directory search
-    media_path = None
-    
-    # Method 1: Try database-stored directory path
-    if channel.directory_path and os.path.exists(channel.directory_path):
-        media_path = channel.directory_path
-        logger.info(f"Using stored directory path: {media_path}")
-    else:
-        # Method 2: Fallback directory search
-        all_dirs = glob.glob(os.path.join(settings.media_dir, '*/')) 
-        for directory in all_dirs:
-            if channel.channel_id in os.path.basename(directory.rstrip('/')):
-                media_path = directory.rstrip('/')
-                # Update the database with the found path for next time
-                channel.directory_path = media_path
-                logger.info(f"Found and saved media directory: {media_path}")
-                break
+    # Find channel media directory - first try stored path, then directory search.
+    # Disk work runs in a worker thread: on slow storage (NAS) it takes seconds
+    # and would otherwise freeze every other request.
+    media_path = await asyncio.to_thread(
+        _find_channel_media_dir, channel.directory_path, channel.channel_id, settings.media_dir
+    )
     
     # Optionally delete media files BEFORE database (for better consistency)
     media_deleted = False
     files_deleted = 0
-    if delete_media and media_path and os.path.exists(media_path):
-        try:
-            # Safety check - ensure we're only deleting within media directory
-            media_path = os.path.abspath(media_path)
-            media_root = os.path.abspath(settings.media_dir)
-            # Use commonpath for safer validation
-            if os.path.commonpath([media_path, media_root]) == media_root:
-                import shutil
-                # Count files before deletion
-                for root, dirs, files in os.walk(media_path):
-                    files_deleted += len(files)
-                shutil.rmtree(media_path)
-                media_deleted = True
-                logger.info(f"Deleted {files_deleted} files from {media_path}")
-        except Exception as e:
-            logger.warning(f"Failed to delete media for channel {channel_id}: {e}")
+    if delete_media and media_path:
+        media_deleted, files_deleted = await asyncio.to_thread(
+            _delete_channel_media, media_path, settings.media_dir, channel_id
+        )
     
     # Delete from database AFTER filesystem operations (cascade deletes Download records)
     db.delete(channel)
@@ -665,7 +722,7 @@ async def delete_channel(
         "channel_id": channel_id,
         "channel_name": channel_name,
         "media_deleted": media_deleted,
-        "files_deleted": files_deleted if media_deleted else 0
+        "files_deleted": files_deleted
     }
 
 
@@ -1053,7 +1110,11 @@ async def get_recent_logs(
 # === DOWNLOAD ENDPOINTS (User Story 5) ===
 
 @router.post("/channels/{channel_id}/download", response_model=DownloadTriggerResponse)
-async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db)):
+async def trigger_channel_download(
+    channel_id: int,
+    background: bool = Query(False, description="Return at once and download in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually trigger download process for a specific channel.
 
@@ -1062,11 +1123,17 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
     sequentially to avoid overwhelming system resources.
 
     BE-007: Coordinate Manual Trigger with Scheduler Lock
-    - If scheduler is running: Returns 202 Accepted and queues the request
-    - If scheduler is idle: Returns 200 OK and executes immediately
+    - If a scheduled or background download is running: Queues the request and returns at once
+    - If nothing is running: Returns 200 OK and executes immediately
+
+    With background=true the response is sent before the download runs. Status
+    is then "started" or "queued", and the result is the first record in
+    GET /channels/{id}/download-history with an id above last_history_id, once
+    the channel has left manual_pending in GET /downloads/active.
 
     Args:
         channel_id: Database ID of the channel to download from
+        background: Do not wait for the download to finish
         db: Database session dependency
 
     Returns:
@@ -1093,17 +1160,20 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
         Response:
         {
             "status": "queued",
-            "message": "Scheduled job in progress. Manual download queued.",
+            "message": "Waiting for other downloads to finish.",
             "position": 1,
             "success": null,
             "videos_downloaded": null
         }
     """
     from fastapi import Response
-    from app.manual_trigger_queue import add_to_queue
+    from app import background_downloads
 
-    # Find the channel
-    channel = db.query(Channel).filter(Channel.id == channel_id).first()
+    # Find the channel. If a channel delete is removing files right now, wait for
+    # it: downloading into a directory that is being removed would leave files
+    # behind for a channel that no longer exists.
+    async with media_delete_lock:
+        channel = db.query(Channel).filter(Channel.id == channel_id).first()
     if not channel:
         raise HTTPException(status_code=404, detail="Channel not found")
 
@@ -1118,40 +1188,27 @@ async def trigger_channel_download(channel_id: int, db: Session = Depends(get_db
         ApplicationSettings.key == "scheduled_downloads_running"
     ).first()
 
-    if scheduler_running_flag and scheduler_running_flag.value == "true":
-        # Scheduler is running - queue this manual request
+    scheduler_running = bool(scheduler_running_flag and scheduler_running_flag.value == "true")
+
+    if background:
+        return background_downloads.start(db, channel_id, scheduler_running)
+
+    if scheduler_running or background_downloads.pending_channel_ids() or background_downloads.is_downloading():
+        # Another download is running - queue this manual request
         logger.info(
-            f"Scheduler is running, queueing manual download for channel {channel_id}"
+            f"Another download is running, queueing manual download for channel {channel_id}"
         )
 
-        try:
-            position = add_to_queue(db, channel_id)
-
-            # Return 202 Accepted with queue status
-            return DownloadTriggerResponse(
-                status="queued",
-                message="Scheduled job in progress. Manual download queued.",
-                position=position,
-                success=None,
-                videos_downloaded=None,
-                error_message=None,
-                download_history_id=None
-            )
-
-        except Exception as e:
-            logger.error(f"Failed to queue manual download for channel {channel_id}: {e}")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to queue download request: {str(e)}"
-            )
+        response = background_downloads.start(db, channel_id, scheduler_running)
+        response.status = "queued"
+        response.position = (response.position or 0) + 1  # 1-based here
+        return response
 
     # === IMMEDIATE EXECUTION (Scheduler not running) ===
     try:
         # Process channel downloads in a worker thread — this is minutes of
         # blocking yt-dlp work that must not stall the event loop
-        success, videos_downloaded, error_message = await asyncio.to_thread(
-            video_download_service.process_channel_downloads, channel, db
-        )
+        success, videos_downloaded, error_message = await background_downloads.download(channel, db)
 
         # === AUTOMATIC VIDEO CLEANUP ===
         # Clean up old videos if channel exceeds configured limit
@@ -1276,23 +1333,21 @@ async def get_dashboard(db: Session = Depends(get_db)):
     ).group_by(Download.channel_id).all()
     stats_by_channel = {row.channel_id: row for row in aggregates}
 
-    # Most recent download run per channel (greatest run_date via self-join)
-    latest_run_subquery = db.query(
-        DownloadHistory.channel_id,
-        func.max(DownloadHistory.run_date).label("max_run_date"),
-    ).group_by(DownloadHistory.channel_id).subquery()
-
+    # Most recent download run per channel. The correlated top-1 subquery reads
+    # one entry of idx_history_channel_date per channel. A GROUP BY max(run_date)
+    # would scan every run ever recorded, and history rows are never purged.
+    # Tie-break identical run_dates by highest id so the result is deterministic.
+    history = aliased(DownloadHistory)
+    latest_run_id = select(history.id).where(
+        history.channel_id == Channel.id,
+        history.run_date.isnot(None),
+    ).order_by(
+        history.run_date.desc(), history.id.desc()
+    ).limit(1).correlate(Channel).scalar_subquery()
     latest_runs = db.query(DownloadHistory).join(
-        latest_run_subquery,
-        (DownloadHistory.channel_id == latest_run_subquery.c.channel_id)
-        & (DownloadHistory.run_date == latest_run_subquery.c.max_run_date),
+        Channel, DownloadHistory.id == latest_run_id
     ).all()
-    # Tie-break identical run_dates by highest id so the result is deterministic
-    run_by_channel = {}
-    for run in latest_runs:
-        existing = run_by_channel.get(run.channel_id)
-        if existing is None or run.id > existing.id:
-            run_by_channel[run.channel_id] = run
+    run_by_channel = {run.channel_id: run for run in latest_runs}
 
     items = []
     total_videos = 0
@@ -1363,12 +1418,25 @@ async def get_active_downloads():
 
     Example:
         GET /api/v1/downloads/active
-        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1}
+        Response: {"active": [{"video_id": "...", "percent": 42.3, ...}], "count": 1,
+                   "manual_pending": [3, 7],
+                   "retries": {"pending": [12], "downloaded": 4, "failed": 1, "skipped": 0}}
+
+    manual_pending lists the channels whose background download is waiting or
+    running, so a client notices when a restart dropped its request. retries does
+    the same for videos: pending are download ids, the counters are the outcomes
+    since the first of them was queued.
     """
     from app.progress_store import download_progress_store
+    from app import background_downloads
 
     active = download_progress_store.snapshot()
-    return {"active": active, "count": len(active)}
+    return {
+        "active": active,
+        "count": len(active),
+        "manual_pending": background_downloads.pending_channel_ids(),
+        "retries": background_downloads.retry_state(),
+    }
 
 
 async def _progress_event_stream(request: Request):
@@ -1454,10 +1522,15 @@ async def list_all_downloads(
     if status is not None:
         query = query.filter(Download.status == status)
 
-    query = query.order_by(Download.created_at.desc())
+    # Count before adding ORDER BY: query.count() on the ordered query would sort
+    # every row (all columns) just to count them.
+    total = query.with_entities(func.count(Download.id)).scalar()
 
-    total = query.count()
-    rows = query.offset(offset).limit(limit).all()
+    # Newest first by id, not created_at. Every insert stamps created_at with the
+    # current time, so ids are assigned in the same order, and SQLite can walk the
+    # primary key (or a filter's index) backwards. There is no index on created_at,
+    # so ordering by it sorts all matching rows for every page.
+    rows = query.order_by(Download.id.desc()).offset(offset).limit(limit).all()
 
     downloads = []
     for download, channel_name in rows:
@@ -1472,8 +1545,37 @@ async def list_all_downloads(
     return GlobalDownloadList(downloads=downloads, total=total)
 
 
+@router.post("/downloads/retry-failed")
+async def retry_failed_downloads(
+    channel_id: Optional[int] = Query(None, description="Only retry videos of this channel"),
+    db: Session = Depends(get_db)
+):
+    """
+    Retry every failed download in the background, one at a time.
+
+    Answers at once. Videos of disabled channels are left out, and so are old
+    videos of a channel that already holds as many newer ones as its limit:
+    the next cleanup would delete them again. Progress and outcome are in
+    "retries" of GET /downloads/active.
+
+    Example:
+        POST /api/v1/downloads/retry-failed?channel_id=1
+        Response: {"queued": 12}
+    """
+    from app import background_downloads
+
+    download_ids = background_downloads.failed_download_ids(db, channel_id)
+    background_downloads.start_retries(download_ids)
+    logger.info(f"Queued {len(download_ids)} failed downloads for a retry")
+    return {"queued": len(download_ids)}
+
+
 @router.post("/downloads/{download_id}/retry", response_model=RetryDownloadResponse)
-def retry_download(download_id: int, db: Session = Depends(get_db)):
+def retry_download(
+    download_id: int,
+    background: bool = Query(False, description="Return at once and retry in the background"),
+    db: Session = Depends(get_db)
+):
     """
     Manually retry a failed download.
 
@@ -1485,8 +1587,13 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
     retries becomes eligible again) and immediately attempts the download,
     including within-run retries for transient errors.
 
+    With background=true the response is sent before the retry runs, success is
+    null and a running scheduled job is waited for. Progress and outcome are in
+    "retries" of GET /downloads/active.
+
     Args:
         download_id: Database ID of the failed download
+        background: Do not wait for the retry to finish
         db: Database session dependency
 
     Returns:
@@ -1500,6 +1607,9 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
     Example:
         POST /api/v1/downloads/789/retry
     """
+    from anyio import from_thread
+    from app import background_downloads
+
     download = db.query(Download).filter(Download.id == download_id).first()
     if not download:
         raise HTTPException(status_code=404, detail="Download not found")
@@ -1515,6 +1625,11 @@ def retry_download(download_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Channel for this download no longer exists")
     if not channel.enabled:
         raise HTTPException(status_code=400, detail="Channel is disabled")
+
+    if background:
+        # The queue belongs to the event loop, and this handler runs in a thread
+        from_thread.run_sync(background_downloads.start_retries, [download_id], True)
+        return RetryDownloadResponse(success=None, download=download)
 
     # Don't compete with a running scheduled job for the same channel/files.
     # Note: this is a best-effort check, not a lock — a scheduled job could
@@ -1653,16 +1768,18 @@ async def get_scheduler_status(db: Session = Depends(get_db)):
     ).first()
 
     last_run_setting = db.query(ApplicationSettings).filter(
-        ApplicationSettings.key == "scheduler_last_run"
+        ApplicationSettings.key == "scheduled_downloads_last_run"  # Written by scheduler_lock
     ).first()
+    enabled = enabled_setting.value == "true" if enabled_setting else False
 
     return {
         # Explicit None check to ensure boolean type (handles None from scheduler_status)
         "scheduler_running": scheduler_status.get("scheduler_running") or False,
-        "scheduler_enabled": enabled_setting.value == "true" if enabled_setting else False,
+        "scheduler_enabled": enabled,
         "cron_schedule": cron_setting.value if cron_setting else None,
-        "next_run": scheduler_status.get("next_run_time"),
-        "last_run": last_run_setting.value if last_run_setting else None,
+        "next_run": scheduler_status.get("next_run_time") if enabled else None,
+        # Stored as naive UTC; without the Z a browser takes it for local time
+        "last_run": f"{last_run_setting.value}Z" if last_run_setting and last_run_setting.value else None,
         "download_job_active": scheduler_status.get("download_job_active", False),
         "total_jobs": scheduler_status.get("total_jobs", 0)
     }
@@ -1750,8 +1867,9 @@ async def toggle_scheduler(
     """
     Enable or disable the scheduler.
 
-    When disabled, scheduled downloads will not run, but the schedule
-    configuration is preserved.
+    When disabled, scheduled downloads will not run (neither global nor
+    per-channel ones), but the schedule configuration is preserved. A run that
+    has already started is not stopped, and manual downloads still work.
 
     Args:
         request: SchedulerEnableRequest with enabled boolean
@@ -1855,7 +1973,6 @@ async def start_nfo_backfill():
             "message": "NFO backfill job started"
         }
     """
-    import asyncio
     from app.nfo_backfill_service import nfo_backfill_service
 
     try:
@@ -1867,9 +1984,8 @@ async def start_nfo_backfill():
         total_channels = nfo_backfill_service.get_channels_needing_backfill()
 
         # Start backfill in background (fire and forget)
-        # Why asyncio.create_task? Allows API to return immediately while job runs
-        # This follows the pattern from scheduled_download_job.py
-        asyncio.create_task(nfo_backfill_service.start_backfill())
+        # Why in the background? Allows API to return immediately while job runs
+        nfo_backfill_service.start_in_background()
 
         return {
             "status": "started",
@@ -1932,7 +2048,6 @@ async def resume_nfo_backfill():
             "message": "NFO backfill job resumed"
         }
     """
-    import asyncio
     from app.nfo_backfill_service import nfo_backfill_service
 
     try:
@@ -1944,7 +2059,7 @@ async def resume_nfo_backfill():
             }
 
         # Resume in background (fire and forget)
-        asyncio.create_task(nfo_backfill_service.resume())
+        nfo_backfill_service.resume_in_background()
 
         return {
             "status": "resumed",

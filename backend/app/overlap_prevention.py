@@ -22,15 +22,25 @@ Usage:
         logger.warning("Job already running, skipping this execution")
 """
 
+import asyncio
 import logging
 from datetime import datetime
 from contextlib import contextmanager
+from typing import Optional
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 from app.models import ApplicationSettings
 from app.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
+
+# Held while media directories are being removed (channel delete, retention
+# cleanup). The removal runs in a worker thread, so other requests keep being
+# served meanwhile; without this lock two removals of the same directory could
+# trip over each other's missing files, both stop early and leave files behind.
+# In-memory on purpose: waiters queue up instead of failing, and a crash cannot
+# leave it locked (the app runs as a single process with one event loop).
+media_delete_lock = asyncio.Lock()
 
 
 class JobAlreadyRunningError(Exception):
@@ -182,20 +192,23 @@ def _update_last_run_timestamp(db: Session, job_name: str):
         # Don't fail the job for timestamp update errors
 
 
-def clear_stale_locks(db: Session, max_age_hours: int = 2):
+def clear_stale_locks(db: Session, max_age_hours: Optional[int] = 2):
     """
     Clear stale scheduler locks on application startup.
 
     A lock is considered stale if:
     - The {job}_running flag is "true" AND
-    - The last_run timestamp is >2 hours old (or missing)
+    - The last_run timestamp is older than max_age_hours (or missing)
+
+    With max_age_hours=None every lock is cleared, whatever its age.
 
     This handles crash scenarios where the scheduler was killed and
     the lock wasn't properly released.
 
     Args:
         db: Database session
-        max_age_hours: Maximum age in hours before a lock is considered stale
+        max_age_hours: Maximum age in hours before a lock is considered stale,
+            or None if no job can be running
 
     Returns:
         Number of stale locks cleared
@@ -203,7 +216,7 @@ def clear_stale_locks(db: Session, max_age_hours: int = 2):
     Example:
         >>> from app.overlap_prevention import clear_stale_locks
         >>> db = SessionLocal()
-        >>> cleared = clear_stale_locks(db, max_age_hours=2)
+        >>> cleared = clear_stale_locks(db, max_age_hours=None)
         >>> logger.info(f"Cleared {cleared} stale locks")
         >>> db.close()
     """
@@ -216,7 +229,7 @@ def clear_stale_locks(db: Session, max_age_hours: int = 2):
 
         cleared_count = 0
         now = utc_now()
-        max_age = max_age_hours * 3600  # Convert to seconds
+        max_age = max_age_hours * 3600 if max_age_hours is not None else None  # Convert to seconds
 
         for flag in running_flags:
             # Extract job name from flag key (e.g., "scheduled_downloads_running" -> "scheduled_downloads")
@@ -229,7 +242,9 @@ def clear_stale_locks(db: Session, max_age_hours: int = 2):
             ).first()
 
             is_stale = False
-            if last_run and last_run.value:
+            if max_age is None:
+                is_stale = True
+            elif last_run and last_run.value:
                 try:
                     last_run_time = datetime.fromisoformat(last_run.value.replace('Z', '+00:00'))
                     age_seconds = (now - last_run_time).total_seconds()

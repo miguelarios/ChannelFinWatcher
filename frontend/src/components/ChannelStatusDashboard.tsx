@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { SchedulerStatusWidget } from './SchedulerStatusWidget'
 import { ActiveDownloads } from './ActiveDownloads'
+import { changeCount, forgetViews, recallView, rememberView } from '@/lib/viewCache'
 
 /**
  * ChannelStatusDashboard Component - Landing page with channel health + storage
@@ -114,6 +115,73 @@ function capacityBarColor(percent: number): string {
   return 'bg-green-500'
 }
 
+interface ChannelCardProps {
+  channel: ChannelSummary
+  isToggling: boolean
+  onToggle: (channel: ChannelSummary) => void
+}
+
+// Memoized so that typing in the search field does not render every card again
+const ChannelCard = React.memo(function ChannelCard({ channel, isToggling, onToggle }: ChannelCardProps) {
+  const health = channelHealth(channel)
+  return (
+    <div
+      className={`border rounded-lg p-4 ${channel.enabled ? 'border-gray-200' : 'border-gray-200 bg-gray-50 opacity-75'}`}
+    >
+      <div className="flex items-start justify-between mb-2">
+        <div className="min-w-0 mr-2">
+          <p className="font-medium text-gray-900 truncate" title={channel.name}>
+            {channel.name || channel.url}
+          </p>
+          <p className="flex items-center text-xs text-gray-500 mt-0.5">
+            <span className={`inline-block h-2 w-2 rounded-full mr-1.5 ${health.color}`} aria-hidden="true" />
+            {health.label}
+          </p>
+        </div>
+        <button
+          onClick={() => onToggle(channel)}
+          disabled={isToggling}
+          title={channel.enabled ? 'Disable monitoring' : 'Enable monitoring'}
+          className="text-gray-400 hover:text-gray-600 disabled:opacity-50 flex-shrink-0"
+        >
+          {channel.enabled ? (
+            <PauseCircleIcon className="h-5 w-5" />
+          ) : (
+            <CheckCircleIcon className="h-5 w-5" />
+          )}
+        </button>
+      </div>
+
+      <div className="space-y-1 text-sm text-gray-700">
+        <p className="flex items-center">
+          <VideoIcon className="h-4 w-4 mr-1.5 text-gray-400" />
+          {channel.video_count}/{channel.limit} videos
+        </p>
+        <p className="flex items-center">
+          <HardDriveIcon className="h-4 w-4 mr-1.5 text-gray-400" />
+          {formatBytes(channel.storage_bytes)}
+        </p>
+        <p className="flex items-center">
+          <ClockIcon className="h-4 w-4 mr-1.5 text-gray-400" />
+          Checked {formatRelativeTime(channel.last_check)}
+        </p>
+        {channel.schedule_override && (
+          <p className="flex items-center text-xs text-gray-500" title={`Custom cron schedule: ${channel.schedule_override}`}>
+            <CalendarClockIcon className="h-4 w-4 mr-1.5 text-gray-400" />
+            Custom schedule: {channel.schedule_override}
+          </p>
+        )}
+      </div>
+
+      {channel.last_run_status === 'failed' && channel.last_run_error && (
+        <p className="text-xs text-red-600 mt-2 line-clamp-2" title={channel.last_run_error}>
+          {channel.last_run_error}
+        </p>
+      )}
+    </div>
+  )
+})
+
 interface ChannelStatusDashboardProps {
   onNavigateToChannels?: () => void
   onNavigateToSettings?: () => void
@@ -123,22 +191,26 @@ export function ChannelStatusDashboard({
   onNavigateToChannels,
   onNavigateToSettings,
 }: ChannelStatusDashboardProps) {
-  const [data, setData] = useState<DashboardData | null>(null)
+  const [data, setData] = useState<DashboardData | null>(() => recallView('dashboard'))
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
   const [search, setSearch] = useState('')
   const [sortKey, setSortKey] = useState<SortKey>('recent')
   const [togglingChannelId, setTogglingChannelId] = useState<number | null>(null)
 
-  const fetchDashboard = useCallback(async (showSpinner = false) => {
+  const fetchDashboard = useCallback(async (showSpinner = false): Promise<void> => {
     if (showSpinner) setIsLoading(true)
     try {
+      const changesBefore = changeCount()
       const response = await fetch('/api/v1/dashboard')
       if (!response.ok) {
         const body = await response.json().catch(() => ({}))
         throw new Error(body.detail || body.error || 'Failed to load dashboard')
       }
-      setData(await response.json())
+      const fresh: DashboardData = await response.json()
+      if (changesBefore !== changeCount()) return await fetchDashboard(showSpinner)
+      setData(fresh)
+      rememberView('dashboard', fresh)
       setError('')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load dashboard')
@@ -153,7 +225,7 @@ export function ChannelStatusDashboard({
     return () => clearInterval(interval)
   }, [fetchDashboard])
 
-  const handleToggleEnabled = async (channel: ChannelSummary) => {
+  const handleToggleEnabled = useCallback(async (channel: ChannelSummary) => {
     setTogglingChannelId(channel.id)
     try {
       const response = await fetch(`/api/v1/channels/${channel.id}`, {
@@ -165,13 +237,14 @@ export function ChannelStatusDashboard({
         const body = await response.json().catch(() => ({}))
         throw new Error(body.detail || 'Failed to update channel')
       }
+      forgetViews()
       await fetchDashboard(false)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update channel')
     } finally {
       setTogglingChannelId(null)
     }
-  }
+  }, [fetchDashboard])
 
   const visibleChannels = (data?.channels || [])
     .filter((channel) => {
@@ -193,7 +266,10 @@ export function ChannelStatusDashboard({
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto">
-      <SchedulerStatusWidget onNavigateToSettings={onNavigateToSettings} />
+      <SchedulerStatusWidget
+        hasChannels={!data || data.totals.enabled_channels > 0}
+        onNavigateToSettings={onNavigateToSettings}
+      />
 
       {/* Live download progress (US-010) - renders nothing when idle */}
       <ActiveDownloads />
@@ -344,66 +420,14 @@ export function ChannelStatusDashboard({
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {visibleChannels.map((channel) => {
-              const health = channelHealth(channel)
-              return (
-                <div
-                  key={channel.id}
-                  className={`border rounded-lg p-4 ${channel.enabled ? 'border-gray-200' : 'border-gray-200 bg-gray-50 opacity-75'}`}
-                >
-                  <div className="flex items-start justify-between mb-2">
-                    <div className="min-w-0 mr-2">
-                      <p className="font-medium text-gray-900 truncate" title={channel.name}>
-                        {channel.name || channel.url}
-                      </p>
-                      <p className="flex items-center text-xs text-gray-500 mt-0.5">
-                        <span className={`inline-block h-2 w-2 rounded-full mr-1.5 ${health.color}`} aria-hidden="true" />
-                        {health.label}
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => handleToggleEnabled(channel)}
-                      disabled={togglingChannelId === channel.id}
-                      title={channel.enabled ? 'Disable monitoring' : 'Enable monitoring'}
-                      className="text-gray-400 hover:text-gray-600 disabled:opacity-50 flex-shrink-0"
-                    >
-                      {channel.enabled ? (
-                        <PauseCircleIcon className="h-5 w-5" />
-                      ) : (
-                        <CheckCircleIcon className="h-5 w-5" />
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="space-y-1 text-sm text-gray-700">
-                    <p className="flex items-center">
-                      <VideoIcon className="h-4 w-4 mr-1.5 text-gray-400" />
-                      {channel.video_count}/{channel.limit} videos
-                    </p>
-                    <p className="flex items-center">
-                      <HardDriveIcon className="h-4 w-4 mr-1.5 text-gray-400" />
-                      {formatBytes(channel.storage_bytes)}
-                    </p>
-                    <p className="flex items-center">
-                      <ClockIcon className="h-4 w-4 mr-1.5 text-gray-400" />
-                      Checked {formatRelativeTime(channel.last_check)}
-                    </p>
-                    {channel.schedule_override && (
-                      <p className="flex items-center text-xs text-gray-500" title={`Custom cron schedule: ${channel.schedule_override}`}>
-                        <CalendarClockIcon className="h-4 w-4 mr-1.5 text-gray-400" />
-                        Custom schedule: {channel.schedule_override}
-                      </p>
-                    )}
-                  </div>
-
-                  {channel.last_run_status === 'failed' && channel.last_run_error && (
-                    <p className="text-xs text-red-600 mt-2 line-clamp-2" title={channel.last_run_error}>
-                      {channel.last_run_error}
-                    </p>
-                  )}
-                </div>
-              )
-            })}
+            {visibleChannels.map((channel) => (
+              <ChannelCard
+                key={channel.id}
+                channel={channel}
+                isToggling={togglingChannelId === channel.id}
+                onToggle={handleToggleEnabled}
+              />
+            ))}
           </div>
         )}
       </div>

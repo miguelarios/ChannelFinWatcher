@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   HistoryIcon,
   RefreshCwIcon,
@@ -26,6 +26,7 @@ import {
  * - Status badges with icons (completed, failed, downloading, pending)
  * - File sizes, timestamps, and error messages for failed downloads
  * - Links to the original video on YouTube
+ * - Retry of one or all failed videos; the backend works them off in the background
  *
  * Technical Details:
  * - Uses GET /api/v1/downloads with channel_id/status/limit/offset query params
@@ -58,6 +59,9 @@ interface ChannelOption {
 }
 
 const PAGE_SIZE = 50
+
+// How often to ask for the state of waiting retries
+const RETRY_POLL_INTERVAL_MS = 3000
 
 const STATUS_OPTIONS = [
   { value: '', label: 'All statuses' },
@@ -146,12 +150,25 @@ export function DownloadHistory() {
   const [channelFilter, setChannelFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [page, setPage] = useState(0)
-  const [retryingId, setRetryingId] = useState<number | null>(null)
-  const [retryError, setRetryError] = useState('')
 
-  const fetchDownloads = useCallback(async () => {
-    setIsLoading(true)
-    setError('')
+  const [isQueueingAll, setIsQueueingAll] = useState(false)
+  // Download ids waiting for a retry; the first one is being retried
+  const [pendingRetries, setPendingRetries] = useState<number[]>([])
+  const [retryWatch, setRetryWatch] = useState(0) // increase to start polling
+  const hadPendingRetries = useRef(false)
+  const [retryError, setRetryError] = useState('')
+  const [retrySuccess, setRetrySuccess] = useState('')
+  const latestFetch = useRef(0)
+
+  // quiet: update the list in place instead of replacing it with a spinner
+  const fetchDownloads = useCallback(async (quiet = false) => {
+    // A quiet refresh is dropped if the filters change, but never replaces the
+    // request that is loading the list for the first time
+    const fetchId = quiet ? latestFetch.current : ++latestFetch.current
+    if (!quiet) {
+      setIsLoading(true)
+      setError('')
+    }
     try {
       const params = new URLSearchParams()
       params.set('limit', String(PAGE_SIZE))
@@ -165,20 +182,68 @@ export function DownloadHistory() {
         throw new Error(data.detail || data.error || 'Failed to load download history')
       }
       const data = await response.json()
+      if (fetchId !== latestFetch.current) return
       setDownloads(data.downloads || [])
       setTotal(data.total || 0)
+      setError('')
+      // Retried videos leave the "Failed" filter, so this page may be gone
+      if (page > 0 && data.total > 0 && !data.downloads?.length) {
+        setPage(Math.ceil(data.total / PAGE_SIZE) - 1)
+      }
     } catch (err) {
+      if (quiet || fetchId !== latestFetch.current) return
       setError(err instanceof Error ? err.message : 'Failed to load download history')
       setDownloads([])
       setTotal(0)
     } finally {
-      setIsLoading(false)
+      if (!quiet && fetchId === latestFetch.current) setIsLoading(false)
     }
   }, [channelFilter, statusFilter, page])
 
+  const fetchDownloadsRef = useRef(fetchDownloads)
   useEffect(() => {
+    fetchDownloadsRef.current = fetchDownloads
     fetchDownloads()
   }, [fetchDownloads])
+
+  // Follow the retries until none is waiting. Also runs once when the view
+  // opens, because retries go on while the user looks at something else.
+  useEffect(() => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout>
+    let lastPending = ''
+
+    const poll = async () => {
+      try {
+        const response = await fetch('/api/v1/downloads/active')
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const { retries } = await response.json()
+        if (cancelled) return
+
+        const pending: number[] = retries?.pending ?? []
+        if (pending.join() !== lastPending || (hadPendingRetries.current && !pending.length)) {
+          lastPending = pending.join()
+          setPendingRetries(pending)
+          fetchDownloadsRef.current(true)
+        }
+        if (!pending.length) {
+          if (hadPendingRetries.current) showRetryResult(retries)
+          hadPendingRetries.current = false
+          return
+        }
+        hadPendingRetries.current = true
+      } catch {
+        // Connection problem: the retries go on without us, ask again later
+      }
+      if (!cancelled) timer = setTimeout(poll, RETRY_POLL_INTERVAL_MS)
+    }
+
+    poll()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [retryWatch])
 
   // Load channels once for the filter dropdown
   useEffect(() => {
@@ -201,40 +266,72 @@ export function DownloadHistory() {
     fetchChannels()
   }, [])
 
-  const handleRetry = async (download: DownloadRecord) => {
-    setRetryingId(download.id)
+  const clearRetryMessages = () => {
     setRetryError('')
+    setRetrySuccess('')
+  }
+
+  const showRetryResult = (result: { downloaded: number; failed: number; skipped: number }) => {
+    const { downloaded, failed, skipped } = result
+    if (downloaded + failed + skipped === 0) {
+      setRetryError('The retries were interrupted by a restart. Please start them again')
+      return
+    }
+    const parts = [`${downloaded} downloaded`]
+    if (failed) parts.push(`${failed} failed`)
+    if (skipped) parts.push(`${skipped} skipped`)
+    const show = failed ? setRetryError : setRetrySuccess
+    show(`Retry finished: ${parts.join(', ')}`)
+  }
+
+  // The backend answers at once and retries in the background. Waiting for the
+  // result would hold one of the browser's six connections for minutes.
+  const queueRetries = async (url: string, what: string) => {
+    clearRetryMessages()
     try {
-      const response = await fetch(`/api/v1/downloads/${download.id}/retry`, { method: 'POST' })
+      const response = await fetch(url, { method: 'POST' })
       const data = await response.json().catch(() => ({}))
       if (!response.ok) {
-        throw new Error(data.detail || data.error || 'Retry failed')
+        throw new Error(data.detail || data.error || 'unknown error')
       }
-      if (!data.success) {
-        throw new Error(data.error_message || 'Download failed again')
+      if (data.queued === 0) {
+        setRetryError('Nothing to retry. Videos of disabled channels are left out')
+        return true
       }
-      await fetchDownloads()
+      hadPendingRetries.current = true
+      setRetryWatch((n) => n + 1)
     } catch (err) {
-      setRetryError(
-        `Retry of "${download.title}" failed: ${err instanceof Error ? err.message : 'unknown error'}`
-      )
-      // Refresh anyway so retry_count/status reflect the attempt
-      await fetchDownloads()
-    } finally {
-      setRetryingId(null)
+      setRetryError(`Retry of ${what} failed: ${err instanceof Error ? err.message : 'unknown error'}`)
+      return false
     }
+    return true
+  }
+
+  const handleRetry = async (download: DownloadRecord) => {
+    setPendingRetries((pending) => [...pending, download.id])
+    if (!(await queueRetries(`/api/v1/downloads/${download.id}/retry?background=true`, `"${download.title}"`))) {
+      setPendingRetries((pending) => pending.filter((id) => id !== download.id))
+      fetchDownloads(true) // the video may have been downloaded meanwhile
+    }
+  }
+
+  const handleRetryAll = async () => {
+    setIsQueueingAll(true)
+    const query = channelFilter ? `?channel_id=${channelFilter}` : ''
+    await queueRetries(`/api/v1/downloads/retry-failed${query}`, 'all failed videos')
+    setIsQueueingAll(false)
   }
 
   const handleChannelFilterChange = (value: string) => {
     setChannelFilter(value)
     setPage(0)
-    setRetryError('')
+    clearRetryMessages()
   }
 
   const handleStatusFilterChange = (value: string) => {
     setStatusFilter(value)
     setPage(0)
-    setRetryError('')
+    clearRetryMessages()
   }
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -251,7 +348,7 @@ export function DownloadHistory() {
             <h2 className="text-xl font-semibold text-gray-900">Download History</h2>
           </div>
           <button
-            onClick={fetchDownloads}
+            onClick={() => fetchDownloads()}
             disabled={isLoading}
             className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 transition-colors"
           >
@@ -297,7 +394,27 @@ export function DownloadHistory() {
               ))}
             </select>
           </div>
+          {downloads.some((d) => d.status === 'failed' && !pendingRetries.includes(d.id)) && (
+            <button
+              onClick={handleRetryAll}
+              disabled={isQueueingAll}
+              className="self-end inline-flex items-center px-3 py-2 rounded-md text-sm font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-50 transition-colors"
+            >
+              <RotateCcwIcon className={`h-4 w-4 mr-2 ${isQueueingAll ? 'animate-spin' : ''}`} />
+              Retry all failed
+            </button>
+          )}
         </div>
+
+        {/* Waiting retries */}
+        {pendingRetries.length > 0 && (
+          <div role="status" className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-md flex items-start">
+            <RotateCcwIcon className="h-5 w-5 text-blue-500 mr-2 flex-shrink-0 mt-0.5" />
+            <p className="text-sm text-blue-700">
+              Retrying failed videos one at a time: {pendingRetries.length} left
+            </p>
+          </div>
+        )}
 
         {/* Error state */}
         {error && (
@@ -316,6 +433,20 @@ export function DownloadHistory() {
               onClick={() => setRetryError('')}
               aria-label="Dismiss retry error"
               className="ml-2 text-red-400 hover:text-red-600 flex-shrink-0"
+            >
+              <XIcon className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {retrySuccess && (
+          <div role="status" className="mb-4 p-3 bg-green-50 border border-green-200 rounded-md flex items-start">
+            <CheckCircleIcon className="h-5 w-5 text-green-600 mr-2 flex-shrink-0 mt-0.5" />
+            <p className="text-sm text-green-700 flex-1">{retrySuccess}</p>
+            <button
+              onClick={() => setRetrySuccess('')}
+              aria-label="Dismiss retry result"
+              className="ml-2 text-green-600 hover:text-green-800 flex-shrink-0"
             >
               <XIcon className="h-4 w-4" />
             </button>
@@ -389,11 +520,13 @@ export function DownloadHistory() {
                               )}
                               <button
                                 onClick={() => handleRetry(download)}
-                                disabled={retryingId !== null}
+                                disabled={pendingRetries.includes(download.id)}
                                 className="mt-1.5 inline-flex items-center px-2 py-1 rounded text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-50 transition-colors"
                               >
-                                <RotateCcwIcon className={`h-3 w-3 mr-1 ${retryingId === download.id ? 'animate-spin' : ''}`} />
-                                {retryingId === download.id ? 'Retrying...' : 'Retry'}
+                                <RotateCcwIcon className={`h-3 w-3 mr-1 ${pendingRetries[0] === download.id ? 'animate-spin' : ''}`} />
+                                {pendingRetries[0] === download.id
+                                  ? 'Retrying...'
+                                  : pendingRetries.includes(download.id) ? 'Queued' : 'Retry'}
                               </button>
                             </>
                           )}
@@ -430,7 +563,7 @@ export function DownloadHistory() {
                 <button
                   onClick={() => {
                     setPage((p) => Math.max(0, p - 1))
-                    setRetryError('')
+                    clearRetryMessages()
                   }}
                   disabled={page === 0 || isLoading}
                   className="inline-flex items-center px-3 py-1.5 rounded-md text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 transition-colors"
@@ -444,7 +577,7 @@ export function DownloadHistory() {
                 <button
                   onClick={() => {
                     setPage((p) => p + 1)
-                    setRetryError('')
+                    clearRetryMessages()
                   }}
                   disabled={page + 1 >= totalPages || isLoading}
                   className="inline-flex items-center px-3 py-1.5 rounded-md text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 transition-colors"

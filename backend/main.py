@@ -22,15 +22,17 @@ from fastapi import FastAPI, Depends
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db, SessionLocal
+from app.database import close_database, get_db, open_database, SessionLocal
 from app.utils import (
     ensure_directories,
     get_directory_info,
     initialize_default_settings,
     sync_all_settings_to_yaml
 )
+from app import background_downloads
 from app.api import router as api_router
 from app.scheduler_service import scheduler_service
+from app.video_download_service import mark_interrupted_downloads, video_download_service
 from app.time_utils import utc_now
 
 
@@ -98,6 +100,9 @@ async def lifespan(app: FastAPI):
         ensure_directories()
         logger.info("Directory structure verified")
 
+        # Before the migrations, which open the database as well
+        open_database()
+
         # Run pending database migrations automatically
         # This ensures schema changes from Alembic migrations are applied
         # NOTE: We do NOT call create_tables() - migrations handle schema
@@ -138,6 +143,10 @@ async def lifespan(app: FastAPI):
             logger.info("Syncing settings to YAML...")
             sync_all_settings_to_yaml(db)
             logger.info("Application settings synced to YAML configuration")
+
+            interrupted = mark_interrupted_downloads(db)
+            if interrupted:
+                logger.info(f"Marked {interrupted} interrupted download(s) as failed")
         except Exception as settings_error:
             logger.error(f"Settings initialization failed: {settings_error}")
             import traceback
@@ -150,6 +159,7 @@ async def lifespan(app: FastAPI):
         logger.info("Starting scheduler service...")
         await scheduler_service.start()
         logger.info("Scheduler service started successfully")
+        background_downloads.resume()
 
         # Configure access log filter (after Uvicorn logging setup completes)
         logger.info("Configuring access log filter...")
@@ -171,11 +181,15 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     logger.info("Shutting down application")
+    # Before the scheduler: its shutdown cancels the jobs, which closes the
+    # database session that the download thread still needs for its result
+    await video_download_service.stop()
     try:
         await scheduler_service.shutdown()
         logger.info("Scheduler service stopped successfully")
     except Exception as e:
         logger.error(f"Error during scheduler shutdown: {e}")
+    close_database()
 
 
 # Create FastAPI app with lifespan management and comprehensive OpenAPI documentation

@@ -50,10 +50,17 @@ if [ "$CURRENT_UID" != "$PUID" ] || [ "$CURRENT_GID" != "$PGID" ]; then
     groupmod -o -g "$PGID" appuser
     usermod -o -u "$PUID" appuser
 
-    # Only the app's own files. The media library is deliberately left alone:
-    # it can be huge, and other apps (Jellyfin, a NAS share) may rely on
-    # its current ownership.
-    chown -R appuser:appuser /app/backend /app/frontend /home/appuser
+    # Only what the app writes to: Python's __pycache__, Next's cache folder
+    # and HOME (npm logs, yt-dlp cache). The rest of /app/frontend is
+    # world-readable and only ever read. Never chown it recursively: in a new
+    # container that copies ~600 MB of node_modules into the writable layer
+    # before the app can start.
+    #
+    # The media library is deliberately left alone: it can be huge, and other
+    # apps (Jellyfin, a NAS share) may rely on its current ownership.
+    chown -R appuser:appuser /app/backend /home/appuser
+    mkdir -p /app/frontend/.next/cache
+    chown appuser:appuser /app/frontend/.next/cache
 fi
 
 # --- Folders ------------------------------------------------------------------

@@ -28,7 +28,7 @@ interface and how downloads behave. For deployment see the
 3. Optionally set a video limit and quality — or leave them to use the global
    defaults.
 4. Click **Add Channel**. Metadata is fetched and the most recent videos begin
-   downloading immediately.
+   downloading in the background (after a scheduled run, if one is active).
 5. Watch progress on the **Dashboard**.
 
 By default a scheduled run every 6 hours keeps each channel's newest videos, and
@@ -117,11 +117,16 @@ own settings.
 ## How downloading works
 
 - **Recent videos only** — a fast, lightweight query lists a channel's newest
-  uploads. **Shorts and live streams are filtered out.** Only the configured
+  uploads. **Shorts are filtered out. Running live streams and upcoming
+  premieres are skipped until they are finished videos.** Only the configured
   number of most-recent regular videos are kept.
 - **No duplicates** — the app tracks what it has by database + files on disk.
-  Already-downloaded videos are skipped; missing files are re-downloaded; files
-  you added manually are picked up by **Reindex**.
+  Already-downloaded videos are skipped; files you added manually are picked up
+  by **Reindex**.
+- **Deleted videos come back** — if you raise a limit again, or a file went
+  missing, the videos are re-downloaded: after the new ones, at most 10 per
+  channel and run, and only while the media volume keeps 10 GB free. The next
+  run (or another click on download) continues.
 - **Sequential** — videos and channels download one at a time to be gentle on
   your system and YouTube.
 - **Automatic cleanup** — after a run, videos beyond a channel's limit are

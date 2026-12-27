@@ -72,9 +72,13 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64,linux/arm64
+          # One scope per service: in a shared one the two jobs overwrite each
+          # other's cache, and the service that finishes first rebuilds everything
+          cache-from: type=gha,scope=dev-${{ matrix.service }}
+          cache-to: type=gha,scope=dev-${{ matrix.service }},mode=max
+          # Pull requests only check that the image builds; nothing is pushed.
+          # arm64 is emulated here and takes about 7 times as long as amd64.
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
 
       - name: Image digest
         run: echo "Image published with digest ${{ steps.build-and-push.outputs.digest }}"

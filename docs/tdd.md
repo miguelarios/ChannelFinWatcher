@@ -79,6 +79,9 @@
   `scheduler_enabled`, `nfo_enabled`, `notification_url`, and the
   `*_running` overlap-prevention locks).
 - APScheduler jobs persist in a separate `data/scheduler_jobs.db`.
+- While the app runs, the main database uses a write-ahead log with
+  `synchronous=NORMAL`, unless it is on a network or FUSE file system, where that
+  is not safe (see `open_database()` in `backend/app/database.py`).
 
 > Schema changes are applied by **Alembic migrations** on startup, not by
 > `create_all`.
@@ -119,12 +122,14 @@ variables, not YAML — see [§7 Tech Stack](#7-tech-stack) and the
 
 #### Core Algorithms
 - **Recent Video Detection**: A lightweight `extract_flat` yt-dlp query lists the
-  channel's most recent uploads; Shorts and live streams are filtered out at
-  extraction time. The configured `limit` bounds how many are kept.
+  channel's most recent uploads; Shorts are filtered out at extraction time.
+  Running live streams and upcoming premieres are skipped until they are
+  finished videos. The configured `limit` bounds how many are kept.
 - **Duplicate Prevention**: `should_download_video()` decides per video using the
   **database + disk state** (not an `archive.txt`): already-completed videos with
-  a file on disk are skipped; missing files are re-downloaded; orphaned files on
-  disk are re-indexed into the database.
+  a file on disk are skipped; missing files are re-downloaded, unless the
+  channel already holds `limit` newer videos (cleanup would delete them again);
+  orphaned files on disk are re-indexed into the database.
 - **Quality Selection**: `quality_preset` maps to a yt-dlp format string
   (`QUALITY_FORMATS`) with graceful fallback to best-available; unknown presets
   fall back to `best`.
@@ -143,6 +148,10 @@ variables, not YAML — see [§7 Tech Stack](#7-tech-stack) and the
   (`POST /downloads/{id}/retry`) resets the counter.
 - **Channel level**: the scheduled job retries a whole channel on transient
   errors and isolates failures so one bad channel never stops the run.
+- **YouTube unreachable**: discovery skips its remaining strategies when no
+  answer comes back at all, and a scheduled run gives up after three such
+  channels in a row. The others get a "Not checked" failure in the history and
+  are tried again at the next run.
 
 #### Overlap Prevention
 - A database-flag lock (`application_settings`, `{job}_running` keys) prevents
@@ -154,6 +163,11 @@ variables, not YAML — see [§7 Tech Stack](#7-tech-stack) and the
   still recorded in `download_history`.
 - Invalid channels: deleted/private channels are handled gracefully.
 - All blocking yt-dlp/ffmpeg/filesystem work runs off the async event loop.
+- Stopping the app aborts a running transfer at its next progress report, so the
+  container stops within a few seconds. The video is recorded as failed without
+  using up a retry; the next run continues from the partial file. Merging a
+  finished download is not cut off. Videos left "downloading" by a killed
+  process are marked as failed at the next startup.
 
 #### Live Progress Capabilities
 - **Progress store**: yt-dlp `progress_hooks` write percent/speed/ETA for each

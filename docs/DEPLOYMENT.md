@@ -86,6 +86,7 @@ ChannelFinWatcher uses three main directories that persist data outside the cont
 channelfinwatcher/
 ├── data/                          # Application data (REQUIRED)
 │   ├── app.db                    # Main application database
+│   ├── app.db-wal, app.db-shm    # Recent changes to it, while the app runs
 │   ├── scheduler_jobs.db         # APScheduler jobs database
 │   ├── config.yaml               # Auto-generated channel configuration
 │   └── cookies.txt               # Optional: YouTube authentication
@@ -467,8 +468,21 @@ df -h ./data ./media ./temp
 
 **Backup database before troubleshooting:**
 ```bash
+# Stop the app first: while it runs, app.db alone can lack the last days' changes
+docker compose stop
 cp data/app.db data/app.db.backup
 cp data/scheduler_jobs.db data/scheduler_jobs.db.backup
+docker compose start
+```
+
+**Restore it:**
+```bash
+docker compose stop
+# Left behind if the app crashed, and must not be mixed with another app.db
+rm -f data/app.db-wal data/app.db-shm data/app.db-journal
+cp data/app.db.backup data/app.db
+cp data/scheduler_jobs.db.backup data/scheduler_jobs.db
+docker compose start
 ```
 
 **Reset database (last resort):**
@@ -478,12 +492,31 @@ docker compose down
 
 # Move old database
 mv data/app.db data/app.db.old
+rm -f data/app.db-wal data/app.db-shm data/app.db-journal
 
 # Start container (will create new database)
 docker compose up -d
 ```
 
 ## Advanced Configuration
+
+### Where to Keep /data
+
+Put `data/` directly on a local disk (ext4, XFS, Btrfs, ZFS). The app then saves
+without waiting for the disk, which keeps it responsive on hard disks and SD cards,
+above all while a video is written to the same disk. After a power cut the last
+saves, usually about 30 seconds, can be undone; the database is not damaged.
+
+On network shares (NFS, SMB) and FUSE folders, which include Unraid's `/mnt/user` and
+folders shared with Docker Desktop, that is not safe. The app notices this at startup
+and uses SQLite's slower default. To benefit there:
+
+- **Unraid**: use the pool path, e.g. `/mnt/cache/appdata/channelfinwatcher:/app/data`,
+  if the share is stored on that pool only (stop the app before you change the path).
+- **Docker Desktop**: use a named volume for `/app/data`.
+
+The log shows the result at each start: `Database journal mode: wal` (fast) or
+`delete` (default).
 
 ### Using Custom Cache Drive for /temp
 
@@ -574,7 +607,8 @@ networks:
 ### What to Backup
 
 **Critical (must backup):**
-- `/data/app.db` - All your settings and channel configurations
+- `/data/app.db` - All your settings and channel configurations (stop the app before
+  you copy it, or copy the whole folder: recent changes are in `app.db-wal`)
 - `/data/scheduler_jobs.db` - Scheduled job information
 
 **Optional (can be re-downloaded):**

@@ -2,7 +2,6 @@
 import os
 import re
 import logging
-import shutil
 from typing import Dict, Optional, Tuple, List
 from pathlib import Path
 from sqlalchemy.orm import Session
@@ -40,7 +39,8 @@ class MetadataService:
         self.settings = get_settings()
         self.media_root = self.settings.media_dir
     
-    def process_channel_metadata(self, db: Session, channel: Channel, url: str) -> Tuple[bool, List[str]]:
+    def process_channel_metadata(self, db: Session, channel: Channel, url: str,
+                                 channel_info: Optional[Dict] = None) -> Tuple[bool, List[str]]:
         """
         Process complete metadata extraction workflow for a channel.
         
@@ -51,6 +51,8 @@ class MetadataService:
             db: Database session
             channel: Channel model instance
             url: YouTube channel URL
+            channel_info: Result of extract_channel_info() if the caller already
+                has it, so the same channel page is not fetched again
             
         Returns:
             Tuple of (success, error_messages)
@@ -64,17 +66,21 @@ class MetadataService:
             db.commit()
             
             # Step 1: Create directory structure
-            directory_success, directory_path, directory_error = self._create_channel_directory(url)
+            directory_success, directory_path, directory_error = self._create_channel_directory(url, channel_info)
             if not directory_success:
                 errors.append(f"Directory creation failed: {directory_error}")
                 channel.metadata_status = "failed"
                 db.commit()
                 return False, errors
             
-            rollback_actions.append(('remove_directory', directory_path))
+            # A folder with content is from an earlier time this channel was added
+            if not os.listdir(directory_path):
+                rollback_actions.append(('remove_directory', directory_path))
             
             # Step 2: Extract and save metadata
-            metadata_success, metadata, metadata_error = youtube_service.extract_channel_metadata_full(url, directory_path)
+            metadata_success, metadata, metadata_error = youtube_service.extract_channel_metadata_full(
+                url, directory_path, (channel_info or {}).get('metadata')
+            )
             if not metadata_success:
                 errors.append(f"Metadata extraction failed: {metadata_error}")
                 self._rollback_operations(rollback_actions)
@@ -188,21 +194,24 @@ class MetadataService:
             db.commit()
             return False, [f"Unexpected error: {e}"]
     
-    def _create_channel_directory(self, url: str) -> Tuple[bool, Optional[str], Optional[str]]:
+    def _create_channel_directory(self, url: str,
+                                  channel_info: Optional[Dict] = None) -> Tuple[bool, Optional[str], Optional[str]]:
         """
         Create organized directory structure for channel.
         
         Args:
             url: YouTube channel URL
+            channel_info: Already extracted channel info; fetched when omitted
             
         Returns:
             Tuple of (success, directory_path, error_message)
         """
         try:
             # Extract basic channel info to get name and ID
-            success, channel_info, error = youtube_service.extract_channel_info(url)
-            if not success:
-                return False, None, f"Could not extract channel info: {error}"
+            if channel_info is None:
+                success, channel_info, error = youtube_service.extract_channel_info(url)
+                if not success:
+                    return False, None, f"Could not extract channel info: {error}"
             
             channel_name = channel_info['name']
             channel_id = channel_info['channel_id']
@@ -282,7 +291,10 @@ class MetadataService:
         for action_type, path in reversed(rollback_actions):  # Reverse order for proper cleanup
             try:
                 if action_type == 'remove_directory' and os.path.exists(path):
-                    shutil.rmtree(path)
+                    # Not recursive: a download can have put videos into subfolders meanwhile
+                    for name in os.listdir(path):
+                        os.remove(os.path.join(path, name))
+                    os.rmdir(path)
                     logger.info(f"Rolled back directory creation: {path}")
                 elif action_type == 'remove_file' and os.path.exists(path):
                     os.remove(path)

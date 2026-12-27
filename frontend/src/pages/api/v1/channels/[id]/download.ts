@@ -6,13 +6,15 @@ import { fetchBackend, formatApiError } from '@/lib/apiClient'
  *
  * Uses 'download' operation type for a 10-minute timeout, since video
  * downloads can take significant time depending on file sizes and
- * network conditions.
+ * network conditions. With ?background=true the backend answers at once, so
+ * the standard timeout applies.
  */
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse
 ) {
   const { id } = req.query
+  const background = req.query.background === 'true'
 
   // Only allow POST method for download
   if (req.method !== 'POST') {
@@ -23,10 +25,10 @@ export default async function handler(
 
   try {
     const { status, data } = await fetchBackend(
-      `/api/v1/channels/${id}/download`,
+      `/api/v1/channels/${id}/download${background ? '?background=true' : ''}`,
       {
         method: 'POST',
-        operationType: 'download', // 10-minute timeout for video downloads
+        operationType: background ? 'standard' : 'download', // 10-minute timeout for video downloads
       }
     )
 
