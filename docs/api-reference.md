@@ -58,7 +58,7 @@ returns that level and above). → `{ "logs": [{timestamp, level, logger, messag
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/api/v1/channels` | List all channels with summary counts. |
-| `POST` | `/api/v1/channels` | Add a channel (extracts metadata, starts initial download). |
+| `POST` | `/api/v1/channels` | Add a channel (extracts metadata, starts the initial download in the background). |
 | `GET` | `/api/v1/channels/{id}` | Get one channel. |
 | `PUT` | `/api/v1/channels/{id}` | Update channel settings (partial). |
 | `DELETE` | `/api/v1/channels/{id}` | Remove a channel (optionally its media). |
@@ -80,6 +80,11 @@ Body:
 ```
 `quality_preset` must be one of `best|2160p|1080p|720p|480p` (else 422). An
 invalid `schedule_override` cron returns 400. Duplicate channels return 400.
+
+The response is sent when the metadata is loaded. The recent videos are then
+downloaded in the background, like a `background=true` download (see below). To
+wait for them, poll until the channel has left `manual_pending`. Nothing is
+downloaded if the metadata failed or `enabled` is `false`.
 
 ### `PUT /api/v1/channels/{id}`
 Any subset of `name`, `limit`, `enabled`, `quality_preset`, `schedule_override`.
@@ -137,7 +142,7 @@ downloaded_bytes, total_bytes, speed, eta_seconds, started_at }], count,
 manual_pending }`.
 `status` is `starting` → `downloading` → `processing` (merge/embed).
 `manual_pending` lists the ids of channels with a waiting or running
-`background=true` download.
+`background=true` download or initial download.
 
 ### `GET /api/v1/downloads/progress/stream`
 `text/event-stream`. Emits `data: {active, count}\n\n` once per second until the

@@ -68,6 +68,7 @@ interface PendingDownload {
 interface ChannelsListProps {
   channels: Channel[]
   selectedChannelId: number | null
+  newChannel?: Channel | null // just added, the backend is downloading its videos
   onSelectChannel: (channelId: number) => void
   onRemoveChannel: (channelId: number) => void
   onUpdateChannel?: (channelId: number, updates: Partial<Channel>) => void
@@ -76,6 +77,7 @@ interface ChannelsListProps {
 export function ChannelsList({
   channels,
   selectedChannelId,
+  newChannel,
   onSelectChannel,
   onRemoveChannel,
   onUpdateChannel,
@@ -145,6 +147,15 @@ export function ChannelsList({
       clearTimeout(downloadMessageTimer.current)
     }
   }, [])
+
+  // Adding a channel starts its first download, so report that result as well
+  useEffect(() => {
+    if (!newChannel) return
+    setPendingDownloads((pending) => ({
+      ...pending,
+      [newChannel.id]: { name: newChannel.name, lastHistoryId: 0 },
+    }))
+  }, [newChannel])
 
   // Report the result of background downloads. Requests run one after the
   // other, so this never uses more than one connection.

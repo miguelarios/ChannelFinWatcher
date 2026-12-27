@@ -46,6 +46,7 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
   const [hasSubmitted, setHasSubmitted] = useState(false)
   const [channels, setChannels] = useState<Channel[]>([])
   const [selectedChannelId, setSelectedChannelId] = useState<number | null>(null)
+  const [downloadingNewChannel, setDownloadingNewChannel] = useState<Channel | null>(null)
 
   /**
    * Client-side URL validation for basic YouTube URL format checking.
@@ -191,7 +192,14 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
         setChannels(prevChannels => [...prevChannels, newChannel])
         setSelectedChannelId(newChannel.id)
         setChannelUrl('') // Clear form
-        setSuccess(`Successfully added channel: ${newChannel.name}`)
+
+        // The backend only starts the first download if the metadata was loaded
+        const downloading = newChannel.metadata_status === 'completed'
+        setDownloadingNewChannel(downloading ? newChannel : null)
+        setSuccess(
+          `Successfully added channel: ${newChannel.name}` +
+            (downloading ? '. Its recent videos are being downloaded in the background' : '')
+        )
         
         // Auto-hide success message after 5 seconds
         setTimeout(() => {
@@ -379,6 +387,7 @@ export function YouTubeDownloader({ onNavigateToSettings }: YouTubeDownloaderPro
           <ChannelsList
             channels={channels}
             selectedChannelId={selectedChannelId}
+            newChannel={downloadingNewChannel}
             onSelectChannel={handleSelectChannel}
             onRemoveChannel={handleRemoveChannel}
             onUpdateChannel={handleUpdateChannel}

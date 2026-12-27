@@ -28,7 +28,7 @@ interface and how downloads behave. For deployment see the
 3. Optionally set a video limit and quality — or leave them to use the global
    defaults.
 4. Click **Add Channel**. Metadata is fetched and the most recent videos begin
-   downloading immediately.
+   downloading in the background (after a scheduled run, if one is active).
 5. Watch progress on the **Dashboard**.
 
 By default a scheduled run every 6 hours keeps each channel's newest videos, and

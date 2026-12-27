@@ -325,6 +325,39 @@ describe('YouTubeDownloader Component - Story 1 Tests', () => {
   })
 
   describe('Loading and Error States', () => {
+    it.each([
+      ['completed', true],
+      ['failed', false],
+    ])('reports the first download of a new channel (metadata %s: %s)', async (metadata_status, downloads) => {
+      jest.useFakeTimers()
+      try {
+        const answer = (fetch as jest.Mock).getMockImplementation()!
+        ;(fetch as jest.Mock).mockImplementation((url: string, options?: RequestInit) => {
+          if (url === '/api/v1/downloads/active') return Promise.resolve(jsonResponse({ manual_pending: [] }))
+          if (url.includes('/channels/7/download-history')) {
+            return Promise.resolve(jsonResponse([{ id: 1, status: 'completed', videos_downloaded: 10 }]))
+          }
+          return answer(url, options)
+        })
+        postChannelResponses.push(jsonResponse({
+          id: 7, url: 'https://www.youtube.com/@New', name: 'New', limit: 10, enabled: true,
+          created_at: '2024-01-01T00:00:00Z', updated_at: '2024-01-01T00:00:00Z', metadata_status,
+        }))
+        const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime })
+        render(<YouTubeDownloader />)
+        await user.type(screen.getByLabelText(/youtube channel url/i), 'https://www.youtube.com/@New')
+        await user.click(screen.getByRole('button', { name: /add channel for monitoring/i }))
+
+        const added = await screen.findByText(/Successfully added channel: New/)
+        expect(/downloaded in the background/.test(added.textContent!)).toBe(downloads)
+
+        await act(async () => { await jest.advanceTimersByTimeAsync(3500) })
+        expect(!!screen.queryByText('Successfully downloaded 10 videos for New')).toBe(downloads)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
     it('shows loading state during form submission', async () => {
       const user = userEvent.setup()
       
