@@ -52,6 +52,12 @@ class VideoDownloadService:
     # Used for file detection, verification, and .info.json path derivation
     VIDEO_EXTENSIONS = ('.mkv', '.mp4', '.webm', '.avi', '.mov', '.flv', '.m4v', '.3gp')
 
+    # Files this app writes next to a video. ffprobe never finds a title in
+    # these, so probing them only costs a process spawn. Keep other types out
+    # unless that holds for them too (e.g. ffprobe can read a title from a
+    # .description file whose text looks like song lyrics).
+    SIDECAR_EXTENSIONS = ('.info.json', '.nfo', '.webp', '.jpg', '.vtt')
+
     # Quality preset → yt-dlp format string (US-015).
     # Each capped preset falls back to progressively lower quality and finally
     # to best-available, so downloads degrade gracefully when the preferred
