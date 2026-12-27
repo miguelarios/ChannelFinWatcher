@@ -14,7 +14,6 @@ import yt_dlp
 from yt_dlp.networking.common import Response
 from yt_dlp.networking.exceptions import TransportError
 
-from app.api import video_download_service
 from app.metadata_service import image_service, metadata_service
 from app.models import Channel
 
@@ -60,8 +59,9 @@ def youtube(monkeypatch, tmp_path):
     monkeypatch.setattr(metadata_service, "media_root", str(tmp_path))
     monkeypatch.setattr(image_service, "_download_image",
                         lambda url, out, base: (True, os.path.join(out, f"{base}.jpg"), None))
-    monkeypatch.setattr(video_download_service, "process_channel_downloads",
-                        lambda channel, db: (fake.downloads.append(channel.name) or True, 0, None))
+    # The first download runs in the background, after the response
+    monkeypatch.setattr("app.background_downloads.start",
+                        lambda db, channel_id, **kwargs: fake.downloads.append(channel_id))
     monkeypatch.setattr("app.api.update_channel_in_yaml", lambda channel: None)
     return fake
 
@@ -90,7 +90,7 @@ def test_add_channel_reads_the_channel_page_once(test_client, db_session, youtub
     assert channel.metadata_status == "completed"
     assert channel.directory_path == str(tmp_path / f"Example [{CHANNEL_ID}]")
     assert channel.cover_image_path
-    assert youtube.downloads == ["Example"]
+    assert youtube.downloads == [channel.id]
 
     saved = _saved_json(channel)
     assert saved["title"] == "Example"
