@@ -26,7 +26,7 @@ These live in the database (`application_settings` table) and mirror to the
 | `default_video_limit` | `10` | 1–100 | Videos kept per channel, applied to **new** channels. |
 | `default_quality_preset` | `best` | `best`, `2160p`, `1080p`, `720p`, `480p` | Quality applied to **new** channels. |
 | `cron_schedule` | `0 */6 * * *` | 5-field cron (≥5 min interval) | Global download schedule. |
-| `scheduler_enabled` | `true` | bool | Master switch for automatic downloads. |
+| `scheduler_enabled` | `true` | bool | Master switch for automatic downloads, including per-channel schedules. Manual downloads still work when it is off. |
 | `nfo_enabled` | `true` | bool | Generate Jellyfin `.nfo` files during downloads. |
 | `nfo_overwrite_existing` | `false` | bool | Overwrite existing NFO files on regeneration. |
 | `notification_url` | `""` | Apprise URL | Failure notifications; blank disables. See [Notifications](#notifications). |
