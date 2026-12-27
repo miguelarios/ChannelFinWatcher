@@ -113,7 +113,7 @@ class SchedulerService:
         """Start scheduler and restore persisted jobs.
 
         Startup sequence:
-        1. Clear any stale locks from previous crashes
+        1. Clear any locks left behind by a crash
         2. Start the APScheduler
         3. Load cron schedule from database
         4. Log recovered jobs for monitoring
@@ -122,10 +122,15 @@ class SchedulerService:
             Exception: If scheduler fails to start
         """
         try:
-            # Clear stale locks from previous runs (crash recovery)
+            # Clear locks from previous runs (crash recovery). The app is a single
+            # process and has not started any job yet, so whoever set them is gone.
+            # Keeping recent ones would block every run until the next restart,
+            # because this is the only place that clears them. (The one other lock
+            # holder, `cfw migrate-layout`, only loses its lock if the backend
+            # restarts during a migration.)
             db = SessionLocal()
             try:
-                cleared_locks = clear_stale_locks(db, max_age_hours=2)
+                cleared_locks = clear_stale_locks(db, max_age_hours=None)
                 if cleared_locks > 0:
                     logger.info(f"Startup: Cleared {cleared_locks} stale lock(s)")
             finally:

@@ -8,11 +8,12 @@ TEST-001: Comprehensive scheduler service testing
 
 import pytest
 from unittest.mock import Mock, patch, MagicMock, call
-from datetime import datetime
+from datetime import datetime, timedelta
 import pytz
 
 from app.scheduler_service import SchedulerService
 from app.models import ApplicationSettings
+from app.time_utils import utc_now
 
 
 class TestSchedulerServiceInitialization:
@@ -66,6 +67,37 @@ class TestSchedulerServiceInitialization:
 
 class TestSchedulerServiceStart:
     """Test suite for scheduler service start."""
+
+    @pytest.mark.parametrize("lock_age", [
+        timedelta(minutes=10),
+        timedelta(hours=3),
+        timedelta(hours=-1),  # Clock set back, e.g. a Raspberry Pi after a power loss
+    ])
+    @patch('app.scheduler_service.AsyncIOScheduler')
+    @pytest.mark.asyncio
+    async def test_start_clears_locks_of_a_killed_run(self, mock_scheduler_class, lock_age, db_session):
+        """A run that was killed must not block the runs after the restart."""
+        started_at = utc_now() - lock_age
+        for job in ("scheduled_downloads", "reindex"):
+            db_session.add(ApplicationSettings(key=f"{job}_running", value="true", updated_at=started_at))
+            db_session.add(ApplicationSettings(key=f"{job}_last_run", value=started_at.isoformat()))
+        db_session.commit()
+
+        flags_at_start = []
+        mock_scheduler = Mock()
+        mock_scheduler.get_jobs.return_value = []
+        mock_scheduler.start.side_effect = lambda: flags_at_start.extend(
+            value for (value,) in db_session.query(ApplicationSettings.value).filter(
+                ApplicationSettings.key.like("%_running")
+            )
+        )
+        mock_scheduler_class.return_value = mock_scheduler
+
+        with patch('app.scheduler_service.SessionLocal', return_value=db_session):
+            await SchedulerService().start()
+
+        # Cleared before the scheduler starts, so no job can meet an old lock
+        assert flags_at_start == ["false", "false"]
 
     @patch('app.scheduler_service.AsyncIOScheduler')
     @pytest.mark.asyncio
