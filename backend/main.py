@@ -31,6 +31,7 @@ from app.utils import (
 )
 from app.api import router as api_router
 from app.scheduler_service import scheduler_service
+from app.video_download_service import mark_interrupted_downloads, video_download_service
 from app.time_utils import utc_now
 
 
@@ -138,6 +139,10 @@ async def lifespan(app: FastAPI):
             logger.info("Syncing settings to YAML...")
             sync_all_settings_to_yaml(db)
             logger.info("Application settings synced to YAML configuration")
+
+            interrupted = mark_interrupted_downloads(db)
+            if interrupted:
+                logger.info(f"Marked {interrupted} interrupted download(s) as failed")
         except Exception as settings_error:
             logger.error(f"Settings initialization failed: {settings_error}")
             import traceback
@@ -171,6 +176,9 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     logger.info("Shutting down application")
+    # Before the scheduler: its shutdown cancels the jobs, which closes the
+    # database session that the download thread still needs for its result
+    await video_download_service.stop()
     try:
         await scheduler_service.shutdown()
         logger.info("Scheduler service stopped successfully")
