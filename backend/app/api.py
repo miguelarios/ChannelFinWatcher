@@ -638,7 +638,7 @@ def _delete_channel_media(media_path: str, media_dir: str, channel_id: int) -> t
         media_path = os.path.abspath(media_path)
         media_root = os.path.abspath(media_dir)
         # Use commonpath for safer validation
-        if os.path.commonpath([media_path, media_root]) == media_root:
+        if os.path.commonpath([media_path, media_root]) == media_root and media_path != media_root:
             # Count files before deletion
             for root, dirs, files in os.walk(media_path):
                 files_deleted += len(files)
