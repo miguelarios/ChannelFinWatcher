@@ -9,13 +9,15 @@ import { fetchBackend, formatApiError } from '@/lib/apiClient'
  * POST /api/v1/downloads/{id}/retry.
  *
  * Uses 'download' operation type for a 10-minute timeout: the backend runs
- * the download synchronously, including its within-run retry backoff.
+ * the download synchronously, including its within-run retry backoff. With
+ * ?background=true it answers at once, so the standard timeout applies.
  */
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse
 ) {
   const { id } = req.query
+  const background = req.query.background === 'true'
 
   if (req.method !== 'POST') {
     res.setHeader('Allow', ['POST'])
@@ -24,10 +26,10 @@ export default async function handler(
 
   try {
     const { status, data } = await fetchBackend(
-      `/api/v1/downloads/${encodeURIComponent(String(id))}/retry`,
+      `/api/v1/downloads/${encodeURIComponent(String(id))}/retry${background ? '?background=true' : ''}`,
       {
         method: 'POST',
-        operationType: 'download',
+        operationType: background ? 'standard' : 'download',
       }
     )
 
