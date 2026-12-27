@@ -79,6 +79,9 @@
   `scheduler_enabled`, `nfo_enabled`, `notification_url`, and the
   `*_running` overlap-prevention locks).
 - APScheduler jobs persist in a separate `data/scheduler_jobs.db`.
+- While the app runs, the main database uses a write-ahead log with
+  `synchronous=NORMAL`, unless it is on a network or FUSE file system, where that
+  is not safe (see `open_database()` in `backend/app/database.py`).
 
 > Schema changes are applied by **Alembic migrations** on startup, not by
 > `create_all`.
