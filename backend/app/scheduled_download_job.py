@@ -36,6 +36,7 @@ from app.video_download_service import video_download_service
 from app.overlap_prevention import scheduler_lock, JobAlreadyRunningError
 from app.utils import is_retryable_error
 from app.time_utils import utc_now
+from app.nfo_backfill_service import waits_for_nfo_writes
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +449,7 @@ def _update_job_statistics(summary: dict, db: Session):
         logger.error(f"Failed to update job statistics: {e}")
 
 
+@waits_for_nfo_writes
 async def cleanup_old_videos(channel: Channel, db: Session) -> int:
     """
     Delete oldest videos when channel exceeds configured limit.

@@ -21,6 +21,7 @@ import json
 import os
 import tempfile
 import shutil
+import threading
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock, mock_open
 import pytest
@@ -1080,35 +1081,69 @@ class TestHelperFunctions:
         assert '<test>' in xml_str
         assert '<child>value</child>' in xml_str
 
-    def test_write_nfo_file_creates_parent_directory(
+    def test_write_nfo_file_does_not_recreate_deleted_directory(
         self,
         nfo_service,
         temp_media_dir
     ):
         """
-        Test _write_nfo_file creates parent directories.
+        Test _write_nfo_file fails if the parent directory is gone.
 
-        Validates:
-        - Parent directories are created if they don't exist
-        - File is written successfully
+        Why? NFOs always go next to existing media. A missing directory means the
+        video or channel was deleted while an NFO job was running, and creating
+        it again would leave a folder with only an NFO file in the library.
         """
-        # Setup: Path with non-existent parent directories
-        nfo_path = os.path.join(temp_media_dir, "new", "nested", "dir", "test.nfo")
-        xml_content = b'<?xml version="1.0" ?><test/>'
+        nfo_path = os.path.join(temp_media_dir, "deleted channel", "test.nfo")
 
-        # Verify: Parent doesn't exist yet
-        assert not os.path.exists(os.path.dirname(nfo_path))
+        with pytest.raises(IOError):
+            nfo_service._write_nfo_file(nfo_path, b'<?xml version="1.0" ?><test/>')
 
-        # Execute
-        nfo_service._write_nfo_file(nfo_path, xml_content)
+        assert os.listdir(temp_media_dir) == []
 
-        # Verify: File created and parent directories exist
-        assert os.path.exists(nfo_path)
-        assert os.path.exists(os.path.dirname(nfo_path))
+    def test_write_nfo_file_simultaneous_writes_do_not_collide(
+        self,
+        nfo_service,
+        temp_media_dir
+    ):
+        """
+        Test two threads writing the same NFO (download + regenerate) both succeed.
 
-        # Verify: Content is correct
+        The first writer is held just before its rename. Without a lock the second
+        writer would use the same .tmp path and rename the file away from it.
+        """
+        nfo_path = os.path.join(temp_media_dir, "test.nfo")
+        real_rename = os.rename
+        first_at_rename, release_first = threading.Event(), threading.Event()
+        renames, errors = [], []
+
+        def held_rename(src, dst):
+            renames.append(src)
+            if len(renames) == 1:
+                first_at_rename.set()
+                assert release_first.wait(5)
+            real_rename(src, dst)
+
+        def write(content):
+            try:
+                nfo_service._write_nfo_file(nfo_path, content)
+            except Exception as e:
+                errors.append(e)
+
+        with patch('app.nfo_service.os.rename', side_effect=held_rename):
+            first = threading.Thread(target=write, args=(b'<first/>',))
+            second = threading.Thread(target=write, args=(b'<second/>',))
+            first.start()
+            assert first_at_rename.wait(5)
+            second.start()
+            second.join(0.3)  # Gives an unlocked second writer time to collide
+            release_first.set()
+            first.join(5)
+            second.join(5)
+
+        assert errors == []
         with open(nfo_path, 'rb') as f:
-            assert f.read() == xml_content
+            assert f.read() == b'<second/>'
+        assert os.listdir(temp_media_dir) == ['test.nfo']
 
     def test_write_nfo_file_atomic_write_pattern(
         self,
