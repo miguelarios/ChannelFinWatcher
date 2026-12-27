@@ -576,6 +576,23 @@ def is_retryable_error(error_message: str) -> bool:
     return any(keyword in error_lower for keyword in retryable_keywords)
 
 
+# Returned by discovery when YouTube can't be reached at all. Must keep an
+# is_retryable_error keyword ("network") so a short outage gets its retry.
+YOUTUBE_UNREACHABLE = "Could not reach YouTube (network problem)"
+
+
+def is_connection_failure(errors: List[str]) -> bool:
+    """
+    Tell from yt-dlp's error lines whether no answer came back at all.
+
+    yt-dlp names the cause at the end of the line, after its own retries.
+    TransportError covers timeouts, refused connections and DNS failures.
+    An HTTP error (429, 503, ...) is an answer, so it doesn't count.
+    """
+    causes = ("caused by TransportError", "caused by ProxyError")
+    return any(cause in error for error in errors for cause in causes)
+
+
 class YtdlpErrorCapture:
     """Capture yt-dlp's own error/warning output for later inspection.
 

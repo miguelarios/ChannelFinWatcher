@@ -1,7 +1,9 @@
 """Unit tests for video download service functionality."""
 import json
 import os
+import socket
 import tempfile
+import threading
 from unittest.mock import Mock, patch, MagicMock
 import pytest
 from datetime import datetime
@@ -10,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.video_download_service import VideoDownloadService, video_download_service
 from app.models import Channel, Download, DownloadHistory
 from app.config import Settings
+from app.utils import YOUTUBE_UNREACHABLE, is_retryable_error
 
 
 @pytest.fixture
@@ -223,6 +226,49 @@ class TestVideoDownloadService:
         assert success is False
         assert videos == []
         assert "Channel is private" in error
+
+    def test_get_recent_videos_stops_when_youtube_never_answers(self, mock_settings):
+        """A dead network is noticed on the first strategy; the others use the same host."""
+        connections = []
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            def accept_and_stay_silent():
+                while True:
+                    try:
+                        connections.append(server.accept()[0])
+                    except OSError:
+                        return  # Server closed, test is over
+            threading.Thread(target=accept_and_stay_silent, daemon=True).start()
+
+            service = VideoDownloadService()
+            service.query_opts.update(
+                proxy=f"http://127.0.0.1:{server.getsockname()[1]}", socket_timeout=0.3, extractor_retries=0)
+            result = service.get_recent_videos(
+                "https://www.youtube.com/@testchannel", channel_id="UC1234567890123456789012")
+            server.shutdown(socket.SHUT_RDWR)
+
+        for connection in connections:
+            connection.close()
+        assert len(connections) == 2  # Web page and API of one strategy (all four: 8)
+        assert result == (False, [], YOUTUBE_UNREACHABLE)
+        assert is_retryable_error(YOUTUBE_UNREACHABLE)
+
+    @patch('app.video_download_service.yt_dlp.YoutubeDL')
+    def test_get_recent_videos_tries_all_strategies_when_youtube_answers(self, mock_ydl_class, mock_settings):
+        """An HTTP error is an answer, so another strategy may still work."""
+        def extract_info(url, download):
+            mock_ydl_class.call_args[0][0]['logger'].error(
+                "ERROR: [youtube:tab] UC1: Unable to download API page: HTTP Error 503: Service Unavailable "
+                "(caused by <HTTPError 503: Service Unavailable>)")
+
+        extract = mock_ydl_class.return_value.__enter__.return_value.extract_info
+        extract.side_effect = extract_info
+
+        success, videos, error = VideoDownloadService().get_recent_videos(
+            "https://www.youtube.com/@testchannel", channel_id="UC1234567890123456789012")
+
+        assert (success, videos) == (False, [])
+        assert "Could not extract videos using any method" in error
+        assert extract.call_count == 4
 
     @patch('app.video_download_service.yt_dlp.YoutubeDL')
     def test_download_video_success(self, mock_ydl_class, mock_settings, test_channel, mock_db, sample_video_info):
