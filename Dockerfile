@@ -15,10 +15,23 @@ RUN npm ci
 
 # Copy frontend source and build
 COPY frontend/ ./
-RUN npm run build
+# The webpack cache only speeds up the next build; keep it out of the image
+RUN npm run build && rm -rf .next/cache/*
 
 # =============================================================================
-# Stage 2: Build Backend Dependencies
+# Stage 2: Frontend Runtime Dependencies
+# =============================================================================
+# What `npm start` needs, without test/lint/build tools. The only optional
+# packages are Next's SWC compiler binaries (~260 MB), used by `next build` only.
+FROM node:22-alpine AS frontend-deps
+
+WORKDIR /app/frontend
+
+COPY frontend/package*.json ./
+RUN npm ci --omit=dev --omit=optional
+
+# =============================================================================
+# Stage 3: Build Backend Dependencies
 # =============================================================================
 FROM python:3.11-slim AS backend-builder
 
@@ -36,15 +49,20 @@ COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 # =============================================================================
-# Stage 3: Final Production Image
+# Stage 4: Final Production Image
 # =============================================================================
+# Users only download layers that changed since their last update, and changing
+# a layer re-creates every layer below it. Keep this order: system packages,
+# npm packages, Python packages, yt-dlp (updated often), then the app itself.
 FROM python:3.11-slim
 
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
+# Install runtime dependencies. Without the recommended packages, which are GPU
+# drivers, GTK and systemd; ffmpeg only remuxes and converts thumbnails here.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     supervisor \
     curl \
+    procps \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
@@ -61,9 +79,23 @@ RUN useradd -m -u 1000 appuser
 # Set working directory
 WORKDIR /app
 
+# Copy frontend runtime dependencies
+COPY --from=frontend-deps --chown=appuser:appuser /app/frontend/node_modules ./frontend/node_modules
+
 # Copy Python dependencies from builder (installed globally)
 COPY --from=backend-builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=backend-builder /usr/local/bin /usr/local/bin
+
+# Update yt-dlp in a small layer of its own (a few MB instead of all Python
+# packages), because an outdated yt-dlp is the usual reason downloads break.
+# CI passes the newest version on PyPI, so this step re-runs only when there is
+# one; any other value just installs the newest. The floor in requirements.txt
+# still applies.
+COPY backend/requirements.txt ./backend/requirements.txt
+ARG YT_DLP_VERSION=
+RUN requirement="$(grep '^yt-dlp' backend/requirements.txt)"; \
+    case "$YT_DLP_VERSION" in [0-9]*) requirement="$requirement,==$YT_DLP_VERSION";; esac; \
+    pip install --no-cache-dir --upgrade "$requirement"
 
 # Fail the build if yt-dlp rejects this Node.js as a JS runtime.
 # yt-dlp raises its minimum Node version over time, and an unsupported runtime
@@ -78,7 +110,6 @@ COPY --chown=appuser:appuser backend/ ./backend/
 
 # Copy frontend build from builder stage
 COPY --from=frontend-builder --chown=appuser:appuser /app/frontend/.next ./frontend/.next
-COPY --from=frontend-builder --chown=appuser:appuser /app/frontend/node_modules ./frontend/node_modules
 COPY --from=frontend-builder --chown=appuser:appuser /app/frontend/package*.json ./frontend/
 COPY --from=frontend-builder --chown=appuser:appuser /app/frontend/next.config.js ./frontend/
 
