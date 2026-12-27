@@ -65,9 +65,7 @@ class TestScheduledDownloadJob:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Verify both channels were processed
         assert mock_process.call_count == 2
@@ -108,9 +106,7 @@ class TestScheduledDownloadJob:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Both channels should be attempted
         assert mock_process.call_count == 2
@@ -128,9 +124,7 @@ class TestScheduledDownloadJob:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Verify statistics were updated (might be called from within context manager)
         assert mock_update_stats.call_count >= 0  # Should be called, but context manager makes it tricky
@@ -140,7 +134,7 @@ class TestScheduledDownloadJob:
     @patch('app.scheduled_download_job.SessionLocal')
     @patch('app.scheduled_download_job._process_channel_with_recovery')
     async def test_job_processes_manual_queue(self, mock_process, mock_session_local, mock_lock):
-        """Test that manual trigger queue is processed after scheduled channels."""
+        """Test that manual downloads get their turn before a channel."""
         # Create at least one channel so job doesn't return early
         channel1 = Mock(id=1, name="Channel 1")
 
@@ -154,13 +148,12 @@ class TestScheduledDownloadJob:
         # Mock successful channel processing
         mock_process.return_value = (True, 5, None)
 
-        # Mock queue processing from the correct module
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_process_queue:
-            mock_process_queue.return_value = (2, 1)  # 2 successful, 1 failed
+        with patch('app.background_downloads.run_before_next_channel', new_callable=AsyncMock) as mock_process_queue:
+            mock_process_queue.return_value = {1}  # just downloaded manually
 
             await scheduled_download_job()
 
-            # Verify queue was processed
+            mock_process.assert_not_called()  # not a second time in this run
             mock_process_queue.assert_called_once()
 
 
@@ -434,9 +427,7 @@ class TestJobStatisticsSummary:
         mock_lock.return_value.__enter__ = Mock()
         mock_lock.return_value.__exit__ = Mock()
 
-        with patch('app.manual_trigger_queue.process_queue', new_callable=AsyncMock) as mock_queue:
-            mock_queue.return_value = (0, 0)
-            await scheduled_download_job()
+        await scheduled_download_job()
 
         # Verify summary was passed to update function
         mock_update.assert_called_once()
