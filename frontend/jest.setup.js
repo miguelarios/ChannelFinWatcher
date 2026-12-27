@@ -1,6 +1,7 @@
 // Import testing-library/jest-dom custom matchers
 // This adds custom matchers like toBeInTheDocument(), toHaveClass(), etc.
 import '@testing-library/jest-dom'
+import { forgetViews } from '@/lib/viewCache'
 
 // Global test setup and configuration
 
@@ -56,4 +57,5 @@ beforeEach(() => {
 afterEach(() => {
   // Clean up after each test
   jest.clearAllTimers()
+  forgetViews()
 })

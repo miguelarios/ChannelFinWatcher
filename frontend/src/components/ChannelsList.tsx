@@ -74,7 +74,7 @@ interface ChannelsListProps {
   onUpdateChannel?: (channelId: number, updates: Partial<Channel>) => void
 }
 
-export function ChannelsList({
+export const ChannelsList = React.memo(function ChannelsList({
   channels,
   selectedChannelId,
   newChannel,
@@ -1317,4 +1317,4 @@ export function ChannelsList({
       )}
     </div>
   )
-}
+})
