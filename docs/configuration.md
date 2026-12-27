@@ -91,7 +91,8 @@ Unknown values fall back to `best`. Changes take effect on the next download.
   interval is 5 minutes. The UI validates expressions live and previews the next
   runs (backed by `GET /api/v1/scheduler/validate`).
 - Runs never overlap — a shared lock serializes the global job, per-channel jobs,
-  manual triggers, and reindex.
+  manual triggers, and reindex. Scheduled jobs due at the same time run one after
+  another.
 
 ---
 

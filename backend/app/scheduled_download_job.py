@@ -24,6 +24,7 @@ Usage:
 
 import logging
 import asyncio
+import functools
 import shutil
 import os
 from typing import Tuple
@@ -39,6 +40,29 @@ from app.time_utils import utc_now
 from app.nfo_backfill_service import waits_for_nfo_writes
 
 logger = logging.getLogger(__name__)
+
+# Turn-taking between the scheduled jobs of this process, first come first served
+_scheduled_job_turn = asyncio.Lock()
+
+
+def _wait_for_turn(job):
+    """
+    Make a scheduled job wait until the other scheduled jobs are done.
+
+    Jobs due in the same minute all start together, and the database flag taken
+    by scheduler_lock only lets the first one through. Skipping the others would
+    repeat at every run, so channels sharing a schedule would never update.
+
+    The wait happens before the job opens its session or reads its channel, so
+    it holds no database connection and sees changes made in the meantime. The
+    queue stays short: with max_instances=1 (see SchedulerService) a job that is
+    still waiting or running is not started a second time.
+    """
+    @functools.wraps(job)  # Keeps the name that persisted APScheduler jobs refer to
+    async def wrapper(*args, **kwargs):
+        async with _scheduled_job_turn:
+            return await job(*args, **kwargs)
+    return wrapper
 
 
 def get_channels_for_global_run(db: Session):
@@ -61,6 +85,7 @@ def get_channels_for_global_run(db: Session):
     ).all()
 
 
+@_wait_for_turn
 async def scheduled_download_job():
     """
     Main scheduled download job with three-tier error handling.
@@ -213,15 +238,17 @@ async def scheduled_download_job():
         db.close()
 
 
+@_wait_for_turn
 async def channel_download_job(channel_id: int):
     """
     Scheduled job for a single channel with a custom schedule (US-016).
 
     Created by SchedulerService for each channel whose schedule_override is
     set. Shares the "scheduled_downloads" lock with the global job, so a
-    per-channel run never overlaps a global run (or another per-channel run)
-    — if the lock is held, this execution is skipped and the channel is
-    picked up at its next scheduled time.
+    per-channel run never overlaps a global run (or another per-channel run).
+    Scheduled jobs due at the same time run one after another; only if the lock
+    is held by something else (e.g. the media migration command) is this
+    execution skipped and the channel picked up at its next scheduled time.
 
     Args:
         channel_id: Database ID of the channel to process
